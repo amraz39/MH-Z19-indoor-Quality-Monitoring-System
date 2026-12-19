@@ -1,644 +1,14 @@
-/**************************************************************
- * Blynk is a platform with iOS and Android apps to control
- * Arduino, Raspberry Pi and the likes over the Internet.
- * You can easily build graphic interfaces for all your
- * projects by simply dragging and dropping widgets.
- * Blynk library is licensed under MIT license
- *
- * You send data in decimals as they go out of Arduino and
- * within the BLYNK application in Android you can choose
- * number of decimals by editing the widget and inside the
- * LABEL write:
- * /pin/      <-- displays value without formating (12.6789)
- * /pin./     <-- displays value rounded to full decimal (13)
- * /pin.#/    <-- displays value rounded with 1 decimal digit (12.7)
- * /pin.##/   <-- displays value rounded with 2 decimals places (12.68)
- * You can also add units. Example:       /pin.#/ C
- *
- **************************************************************
- *
- * WARNING :
- * For this example you'll need SimpleTimer library:
- *   https://github.com/jfturcot/SimpleTimer
- * Visit this page for more information:
- *   http://playground.arduino.cc/Code/SimpleTimer
- *
- * Blynk library installed in Arduio must be 0.6.1
- *
- * v. 5/29/2026 by AM  (v6.7 original)
- * v. 6/12/2026 by AM  (v6.8 — UART cross-check, zero-cal, ABC control)
- * v. 6/14/2026 by AM  (v6.9 — logic audit and bug fixes, see list below)
- * v. 6/28/2026 by AM  (v6.12 — WiFi RSSI reported on V14)
- * v. 7/03/2026 by AM  (v6.13 — LAYER 12: UART sensor offset auto-recovery)
- * v. 7/05/2026 by AM  (v6.14 - restarts the STM32F051 MCU inside the CO2 sensor via BLYNK_WRITE(V22) 0x8D
- *
- * ============================================================
- * v6.9 BUG FIXES AND IMPROVEMENTS
- * ============================================================
- *
- * FIX 1 — SENSOR_STUCK and FAULT_LATCHED state interference
- *
- *   When sensorStuck fired it forced rawPPM = -1, which then
- *   incremented consecutiveFaults until FAULT_LATCH_COUNT was
- *   reached and faultLatched overwrote diagState with
- *   "FAULT_LATCHED", silently erasing "SENSOR_STUCK".
- *
- *   The two failure modes are now tracked independently via a
- *   dedicated sensorStuckLatched flag. The fault latch path
- *   is skipped when the failure reason is a stuck sensor.
- *   diagState priority: SENSOR_STUCK > FAULT_LATCHED > others.
- *
- * ------------------------------------------------------------
- *
- * FIX 2 — Watchdog not updated during controlled recovery
- *
- *   lastValidReadingTime was only updated when
- *   !controlledRecoveryActive was true. This meant a
- *   controlled recovery lasting > 5 min would trigger a
- *   watchdog restart even though the system was functioning.
- *
- *   lastValidReadingTime is now updated on every accepted
- *   measurement path, including controlled recovery.
- *
- * ------------------------------------------------------------
- *
- * FIX 3 — Dead no-op else branch removed
- *
- *   The else-if branch after the median consensus block:
- *
- *     else if (!validMeasurement) { validMeasurement = false; }
- *
- *   was a pure no-op. Removed with a comment explaining that
- *   validMeasurement is already false in that path.
- *
- * ------------------------------------------------------------
- *
- * FIX 4 — Identical if/else in invalid-path alpha selection
- *
- *   Both branches of the if (faultLatched) / else block in
- *   the invalid-measurement fallback path assigned 0.05f.
- *   The if/else is removed; a single assignment with a
- *   comment covers both cases cleanly.
- *
- * ------------------------------------------------------------
- *
- * FIX 5 — STUCK_THRESHOLD raised and low-CO2 guard added
- *
- *   STUCK_THRESHOLD = 40 (3.3 min) was too aggressive.
- *   At low CO2 concentrations (fresh air, ~400 ppm) the
- *   MH-Z19 legitimately outputs the same integer value for
- *   many cycles because the NDIR noise floor is smaller
- *   than 1 LSB in that range.
- *
- *   Changes:
- *     - STUCK_THRESHOLD raised from 40 to 72 cycles (6 min)
- *     - Stuck detection is now suppressed when smoothPPM
- *       is below STUCK_LOW_CO2_THRESHOLD (500 ppm), where
- *       integer repetition is physically normal behaviour.
- *
- *   [v6.11] STUCK_LOW_CO2_THRESHOLD lowered from 500 to 420 ppm.
- *   The original 500 ppm guard was too wide — a genuinely frozen
- *   PWM signal also outputs ~390 ppm (sensor default/reset value)
- *   and was therefore invisible to stuck detection. Confirmed by
- *   a real incident where the sensor was locked at 390 ppm with
- *   no response to a breath test. 420 ppm covers only the true
- *   NDIR noise floor while restoring stuck detection in the
- *   390-500 ppm fresh-air range where freezes can actually occur.
- *
- * ------------------------------------------------------------
- *
- * FIX 6 — medianConsensusCount not reset on fault latch entry
- *
- *   If a fault was latched while medianConsensusCount was
- *   partially accumulated, the stale count could cause a
- *   spurious consensus override immediately after latch
- *   clearance. medianConsensusCount is now reset to zero
- *   whenever faultLatched becomes true.
- *
- * ------------------------------------------------------------
- *
- * FIX 7 — Daily restart re-entry guard added
- *
- *   If the device rebooted before 02:01 had elapsed, the
- *   restart window could trigger again on the same night.
- *   A restartedToday boolean is now set before ESP.restart()
- *   and cleared at 02:00:00 so only one restart per night
- *   is allowed. NTP unavailability is unchanged (no restart).
- *
- * ============================================================
- *
- * ============================================================
- * ORIGINAL BUG FIXES
- * ============================================================
- *
- * BUG 1 — pulseIn timeout / phase issue
- *
- *   pulseIn(pin, HIGH, timeout) was called at random phase
- *   of the MH-Z19 PWM cycle.
- *
- *   This could cause partial pulse measurements and invalid
- *   ppm computation.
- *
- *   FIX:
- *   Synchronize to LOW phase first.
- *
- * ------------------------------------------------------------
- *
- * BUG 2 — frozen smoother
- *
- *   Old code reused smoothPPM as fallback after invalid
- *   measurements:
- *
- *      smoothPPM = smoothPPM
- *
- *   permanently freezing output.
- *
- *   FIX:
- *   Use lastValidPPM separately.
- *
- * ------------------------------------------------------------
- *
- * BUG 3 — WiFi interrupt corruption
- *
- *   ESP8266 WiFi stack interrupts pulseIn() timing.
- *
- *   Example:
- *
- *      TH real     = 150ms
- *      WiFi pause  = 300ms
- *      TH measured = 450ms
- *
- *   producing false high ppm values.
- *
- *   FIX:
- *   Validate full cycle:
- *
- *      TH + TL ≈ 1004ms
- *
- * ------------------------------------------------------------
- *
- * BUG 4 — GPIO16 instability
- *
- *   GPIO16:
- *
- *      - lacks proper interrupt behavior
- *      - tied to RTC subsystem
- *      - unreliable with pulseIn()
- *      - unstable under WiFi activity
- *
- *   FIX:
- *   Move PWM input to GPIO14 (D5).
- *
- * ------------------------------------------------------------
- *
- * BUG 5 — RF / supply interference
- *
- *   WiFi RF activity introduces:
- *
- *      - power ripple
- *      - timing jitter
- *      - ground bounce
- *      - analog instability
- *
- *   FIX:
- *   Avoid sensor acquisition during active reconnect bursts.
- *
- * ------------------------------------------------------------
- *
- * BUG 6 — MH-Z19 ABC recalibration disturbances
- *
- *   Automatic Baseline Calibration may occasionally create
- *   transient unstable measurements around ~24h uptime.
- *
- *   FIX:
- *   Multi-stage contextual suppression and recovery logic.
- *
- * ============================================================
- * 6-LAYER PROTECTION ARCHITECTURE (original)
- * ============================================================
- *
- * LAYER 1 — PWM phase synchronization
- *
- * LAYER 2 — Full cycle validation
- *
- * LAYER 3 — Rate-of-change rejection
- *
- * LAYER 4 — WiFi coexistence protection
- *
- * LAYER 5 — ABC recalibration suppression
- *
- * LAYER 6 — Daily baseline plausibility validation
- *
- * ============================================================
- * INDUSTRIAL PROTECTION ADDITIONS (v6.7)
- * ============================================================
- *
- * LAYER 7 — Rolling median outlier rejection
- *
- *   A circular buffer of MEDIAN_WINDOW raw samples is
- *   maintained. The median of the buffer is computed each
- *   cycle and used as the primary input to the smoother.
- *
- *   Why median and not mean:
- *   The median is immune to single or double corrupted
- *   readings (WiFi spikes, ABC glitches). A single corrupted
- *   sample contributes nothing to the median as long as it
- *   is outvoted by honest samples.
- *
- *   Consensus override:
- *   If the median disagrees with lastValidPPM but the
- *   individual reading also disagrees consistently, the
- *   median is allowed to override a rate-rejection after
- *   MEDIAN_CONSENSUS_COUNT consecutive agreements.
- *   This ensures real large CO2 changes (opening a door,
- *   many people entering a room) are not permanently
- *   blocked by the rate limiter.
- *
- * ------------------------------------------------------------
- *
- * LAYER 8 — Stuck sensor detection
- *
- *   If raw ppm reads exactly the same integer value for
- *   STUCK_THRESHOLD consecutive cycles, the sensor is
- *   declared stuck (frozen output from hardware failure
- *   or PWM signal loss).
- *
- *   A stuck sensor is NOT the same as a stable environment
- *   because in a real room the MH-Z19 always shows small
- *   natural variation (±5–15 ppm) due to NDIR noise.
- *
- *   On SENSOR_STUCK the system holds the last stable
- *   smoothed value and reports the fault.
- *
- *   [v6.9 FIX 5] STUCK_THRESHOLD raised from 40 to 72 cycles
- *   (~6 min). Detection suppressed below 500 ppm where
- *   integer repetition is physically normal for this sensor.
- *
- *   [v6.9 FIX 1] sensorStuckLatched tracks the stuck state
- *   independently of faultLatched so neither overwrites the
- *   other's diagState.
- *
- * ------------------------------------------------------------
- *
- * LAYER 9 — Fault latching
- *
- *   consecutiveFaults is incremented on every failed or
- *   rejected measurement. When it reaches FAULT_LATCH_COUNT
- *   the faultLatched flag is set and diagState is forced to
- *   FAULT_LATCHED.
- *
- *   A latched fault requires FAULT_CLEAR_COUNT consecutive
- *   valid measurements to clear. This prevents rapid
- *   OK/FAULT state oscillation during intermittent noise.
- *
- *   During a latched fault the smoother uses a very
- *   conservative alpha (0.05) so that one stray reading
- *   cannot rapidly corrupt the displayed value.
- *
- *   [v6.9 FIX 1] consecutiveFaults is NOT incremented when
- *   the invalid reading originates from a stuck sensor
- *   (sensorStuckLatched == true). These two failure modes
- *   are now tracked and reported independently.
- *
- *   [v6.9 FIX 6] medianConsensusCount is reset to zero when
- *   faultLatched becomes true to prevent stale consensus
- *   from causing a spurious override after latch clearance.
- *
- * ------------------------------------------------------------
- *
- * LAYER 10 — Adaptive plausibility thresholds
- *
- *   The rate-of-change limit is no longer fixed at 500 ppm.
- *   getAdaptiveRateLimit() returns a context-aware value:
- *
- *   Context                   Limit    Reason
- *   ─────────────────────────────────────────────────
- *   Boot / not yet stable     700      sensor warming up
- *   ABC time window (20-28h)  800      known ABC jumps
- *   Strong downward trend     700      active ventilation
- *   After fault recovery      400      be conservative
- *   Normal operation          500      nominal
- *
- *   The median consensus override uses 1.5× this limit
- *   (but never above 1200) because the median itself
- *   already filtered most noise.
- *
- * ------------------------------------------------------------
- *
- * LAYER 12 — UART sensor offset fault detection and auto soft-reset  [NEW v6.13]
- *
- *   PROBLEM OBSERVED:
- *   The sensor sometimes shifts its baseline upward by a large fixed
- *   offset (400-500 ppm) and holds it indefinitely. Both PWM and UART
- *   are elevated equally — delta stays small (~80 ppm) — so no existing
- *   layer detects it. Only a power cycle restores normal operation.
- *
- *   ROOT CAUSE:
- *   Internal MH-Z19 NDIR baseline corruption. The sensor's onboard MCU
- *   loses its zero reference. This is distinct from ABC recalibration
- *   (ABC shifts slowly over 24h; this fault shifts suddenly by hundreds
- *   of ppm) and from PWM corruption (both UART and PWM are affected).
- *
- *   DETECTION (all must be true):
- *   1. Both PWM smoothPPM and UART are above OFFSET_FAULT_PPM_THRESHOLD.
- *   2. dailyMinPPM < OFFSET_FAULT_BASELINE_MAX — room was clean today.
- *   3. Condition persists for OFFSET_FAULT_CONFIRM_CYCLES consecutive
- *      cycles (30 s) — rules out real transient spikes.
- *
- *   RECOVERY:
- *   1. Send MH-Z19 UART soft-reset (0xFF 0x01 0x8D ... 0x72).
- *      Sensor restarts its internal cycle (~5 s), then resumes.
- *   2. Reset firmware state (smoother, median, stuck, fault latch).
- *   3. After OFFSET_FAULT_MAX_RESETS failures, escalate to ESP.restart().
- *
- *   SOFT RESET COMMAND:
- *     0xFF 0x01 0x8D 0x00 0x00 0x00 0x00 0x00 0x72
- *     Checksum: sum = 0x01+0x8D = 0x8E; ~0x8E+1 = 0x72  ok
- *     Sensor sends NO response.
- *
- *   NEW DIAG STATES:
- *     [OFFSET_FAULT]     detected, soft reset about to be sent
- *     [OFFSET_RECOVERY]  reset sent, waiting for normal output
- *
- *   NEW SERIAL FIELD:
- *     OFST   offset fault cycle counter / total reset count
- *
- * ------------------------------------------------------------
- *
- * LAYER 11 — Software watchdog restart
- *
- *   lastValidReadingTime is updated on every accepted
- *   measurement. If no valid reading is obtained within
- *   WATCHDOG_TIMEOUT_MS (default 5 minutes) the device
- *   prints a diagnostic line and calls ESP.restart().
- *
- *   This recovers from:
- *   - PWM signal loss (cable fault, sensor power loss)
- *   - Sustained WiFi interference making all readings
- *     fail rate or cycle checks
- *   - Any deadlock in the protection logic
- *
- *   The watchdog timer resets on every valid reading so
- *   it does not interfere with normal stable operation.
- *
- *   [v6.9 FIX 2] lastValidReadingTime is now updated on the
- *   controlled-recovery path as well. Previously it was
- *   only updated when !controlledRecoveryActive, which
- *   meant a controlled recovery lasting > 5 min would
- *   trigger a watchdog restart even though the measurement
- *   pipeline was alive and functioning.
- *
- * ============================================================
- * ADAPTIVE SMOOTHING (v6.7)
- * ============================================================
- *
- *   Original fixed alpha:
- *
- *      smoothPPM = 0.7 * smoothPPM + 0.3 * ppm5
- *
- *   This required 17–18 cycles to converge after a real
- *   step change (e.g. 395 → 750 ppm) because:
- *
- *      after 17 cycles: 750 - 355 * 0.7^17 ≈ 748 ppm
- *
- *   New adaptive alpha based on |ppm5 - smoothPPM|:
- *
- *      delta > 200 ppm  →  alpha = 0.75  (fast tracking)
- *      delta > 50  ppm  →  alpha = 0.55  (medium)
- *      delta > 20  ppm  →  alpha = 0.40  (moderate)
- *      delta ≤ 20  ppm  →  alpha = 0.25  (heavy smoothing)
- *
- *   The larger alpha for large confirmed delta means the
- *   smoother converges in 5–7 cycles instead of 17–18,
- *   while still suppressing small noise with α = 0.25.
- *
- *   The median (Layer 7) ensures the large delta is only
- *   seen when the change is real and sustained, not when
- *   it is a single WiFi spike. Without the median, high
- *   alpha on a spike would corrupt the smoother.
- *   Together, median + adaptive alpha give both speed
- *   and robustness.
- *
- *   Conservative overrides (unchanged from v6):
- *   - controlledRecoveryActive → alpha = 0.10
- *   - faultLatched (new)       → alpha = 0.05
- *   - invalid fallback path    → alpha = 0.05
- *
- * ============================================================
- * ENGINEERING DIAGNOSTIC STATES
- * ============================================================
- *
- * These states are appended to Slovak messages:
- *
- *   [OK]
- *      Normal stable operation, CO2 trend flat.
- *
- *   [OK_RISING]
- *      (NEW v6.11) Normal operation, CO2 trending upward.
- *      Matches "Vzduch sa zhorsuje." / "Zacni vetrat." messages.
- *
- *   [OK_FALLING]
- *      (NEW v6.11) Normal operation, CO2 trending downward.
- *      Matches "Vzduch je dobry." / "Kvalita sa zlepsuje." messages.
- *
- *   [OK_RECOVERED]
- *      System recovered from temporary instability.
- *
- *   [BOOT]
- *      Startup stabilization period.
- *
- *   [PWM_INVALID]
- *      TH + TL invalid.
- *      Indicates timing corruption.
- *
- *   [HIGH_TIMEOUT]
- *      pulseIn(HIGH) timeout.
- *
- *   [LOW_TIMEOUT]
- *      pulseIn(LOW) timeout.
- *
- *   [PPM_RANGE]
- *      Impossible ppm value computed.
- *
- *   [RATE_REJECT]
- *      Physically impossible ppm jump rejected.
- *
- *   [RATE_RECOVERY]
- *      Protection system detected deadlock and recovered
- *      automatically.
- *
- *   [ABC_RECOVERY]
- *      Temporary ABC recalibration disturbance suppression.
- *
- *   [SENSOR_RECOVERY]
- *      Temporary invalid reads but fallback stabilization
- *      active.
- *
- *   [SENSOR_STUCK]
- *      (NEW) Sensor output frozen for STUCK_THRESHOLD
- *      consecutive cycles. Hardware fault suspected.
- *
- *   [FAULT_LATCHED]
- *      (NEW) Consecutive fault count exceeded latch
- *      threshold. Requires FAULT_CLEAR_COUNT good reads
- *      to clear.
- *
- *   [WATCHDOG]
- *      (NEW) No valid reading for WATCHDOG_TIMEOUT_MS.
- *      Device will restart immediately after logging.
- *
- *   [OFFSET_FAULT]
- *      (NEW v6.13) Both PWM and UART sustained above
- *      OFFSET_FAULT_PPM_THRESHOLD while daily baseline
- *      was low. Internal sensor offset corruption detected.
- *      Soft reset command being sent via UART.
- *
- *   [OFFSET_RECOVERY]
- *      (NEW v6.13) Soft reset sent. Waiting for sensor
- *      to resume normal output. All firmware state reset.
- *
- *   [WIFI_LOST]
- *      WiFi disconnected.
- *
- *   [BLYNK_LOST]
- *      WiFi connected but Blynk disconnected.
- *
- *   [WIFI_RECONNECT]
- *      Reconnection/re-authentication in progress.
- *
- * ============================================================
- * Eleven new serial fields added below the original block:
- * ============================================================ 
- *
- * Field	Shows
- * ------------------------------------------------------------
- * ALPH	  Current smoothing alpha (e.g. 0.75 / 0.25)
- * RLIM	  Current rate-of-change limit in ppm
- * MEDY	  Median buffer ready (0/1)
- * MEDN	  Last computed median value
- * MEDC	  Median consensus counter
- * STCK	  Stuck counter / OK or STUCK
- * FLTC	  Consecutive faults / OK or LATCHED
- * TFLT	  Lifetime total fault count
- * TMRJ	  Lifetime median-rejected spike count
- * WDGT	  Seconds since last valid reading / limit
- * RATE	  Rate-reject consecutive counter
- *
- * ============================================================
- * [NEW v6.8] UART CROSS-CHECK AND CALIBRATION CONTROL
- * ============================================================
- *
- * The MH-Z19 sensor simultaneously outputs both PWM and UART
- * from its onboard processor. No existing wires need to be
- * changed. Add only two new wires:
- *
- *   MH-Z19 TX  →  ESP8266 GPIO0  (D3)   [SW_UART_RX]
- *   MH-Z19 RX  →  ESP8266 GPIO15 (D8)   [SW_UART_TX]
- *
- * To use different pins later, change only two #defines:
- *
- *   #define SW_UART_RX  0
- *   #define SW_UART_TX  15
- *
- * While the two wires are NOT connected readCO2UART() always
- * returns -1 (150 ms response timeout) and V13 is never
- * written to Blynk. The Python dashboard reads None for V13
- * and keeps both calibration buttons gray/disabled with no
- * code change needed on the dashboard side.
- *
- * NOTE: SoftwareSerial on ESP8266 is interrupt-driven.
- * Heavy WiFi activity can corrupt individual UART bytes.
- * PWM remains the primary measurement path. UART is used
- * only as a cross-check and for calibration commands.
- *
- * GPIO15 has a 10k pull-down to GND on the ESP8266 board.
- * This holds it LOW during boot (required boot mode) and
- * does not interfere with SoftwareSerial TX after boot.
- *
- * ============================================================
- * [NEW v6.8] VIRTUAL PINS — COMPLETE MAP
- * ============================================================
- *
- *   V3   = engineering message        (write each cycle)
- *   V10  = temperature                (write each cycle)
- *   V11  = humidity                   (write each cycle)
- *   V12  = CO2 ppm  PWM smoothed      (write each cycle)
- *
- *   V13  = CO2 ppm  UART raw          [NEW v6.8]
- *            Written ONLY when readCO2UART() succeeds.
- *            If wires not connected → never written →
- *            dashboard reads None → buttons stay disabled.
- *
- *   V14  = WiFi RSSI (dBm)            [NEW v6.12]
- *            Written each cycle. Raw dBm value from
- *            WiFi.RSSI(). Dashboard converts to quality %.
- *            Typical range: -30 (excellent) to -90 (poor).
- *
- *   V20  = zero calibration trigger   [NEW v6.8]
- *            BLYNK_WRITE handler.
- *            Dashboard writes 1 after user confirms dialog.
- *            Sends zero-cal UART command to sensor.
- *            ONLY trigger when sensor has been in fresh
- *            outdoor air (~400 ppm) for at least 20 min.
- *            Calibrating indoors corrupts the baseline.
- *
- *   V21  = ABC state                  [NEW v6.8]
- *            Written each cycle: 1=enabled, 0=disabled.
- *            BLYNK_WRITE handler: write 1 to enable,
- *            0 to disable ABC.
- *            Allows toggling ABC remotely via dashboard.
- *
- *   V23  = telemetry heartbeat counter  [NEW]
- *            Incremented and published once per second by its own timer.
- *            Dashboard watches the sequence advance to distinguish
- *            a live ESP8266 from cached identical sensor values.
- *
- *   V22  = manual sensor soft reset    [NEW v6.14]
- *            BLYNK_WRITE handler.
- *            Dashboard writes 1 after user confirms dialog.
- *            Calls sendSoftResetUART() to reset sensor
- *            internal MCU state without cutting power.
- *            Use when sensor reads high but room is clean,
- *            or after offset fault that did not self-recover
- *            via automatic LAYER 12 logic.
- *            Sensor goes silent ~3-5 s then resumes.
- *            Writes 0 back to V22 to prevent re-trigger
- *            on next Blynk sync.
- *
- * ============================================================
- * [NEW v6.8] ADDITIONAL DIAGNOSTIC STATE
- * ============================================================
- *
- *   [UART_CAL]
- *      Zero calibration UART command was just sent.
- *      Transient — clears on the next valid PWM reading.
- *
- * ============================================================
- * [NEW v6.8] ADDITIONAL SERIAL DIAGNOSTIC FIELDS
- * ============================================================
- *
- * Two new fields appended after the existing v6.7 RATE field:
- *
- * Field    Shows
- * -------------------------------------------------------
- * UART     Last UART CO2 reading in ppm.
- *          -1 = wires not connected or read failed.
- *          Also prints delta vs current smoothPPM.
- * UABC     ABC enable state as tracked by firmware:
- *          ON (factory default) or OFF.
- *
- * ============================================================
- * Strong recommendation if not already present:
- * ============================================================
- *
- * 100nF ceramic near MH-Z19 VCC/GND
- * 47–220uF electrolytic near MH-Z19 supply
- * optionally another 100uF near fan supply
- *
- **************************************************************/
+/* SensorValue6 - ESP8266, local Blynk 0.6.1 and MH-Z19.
+ * Current behavior: adaptive local CO2 fault detection and guarded recovery.
+ * See README.md and co2_health.h for current algorithm and limitations.
+ * Historical versions are preserved in numbered .OLD files and Git history.
+ * Blynk platform/library: MIT licensed by its authors.
+ */
 
+#define FIRMWARE_VERSION "6.15.0"
 #define BLYNK_PRINT Serial
 
+#include "co2_health.h"
 #include <ESP8266WiFi.h>
 #include <BlynkSimpleEsp8266.h>
 #include <SimpleTimer.h>
@@ -799,16 +169,7 @@ String diagState = "BOOT";
 
 bool hadRecentInvalidMeasurement = false;
 
-/* [v6.9 FIX 7] Daily-restart re-entry guard.
- *
- * The restart window is 02:01:02–02:01:17 (checked every 5 s).
- * If the device reboots and comes back up before the window closes,
- * it would restart again on the same night. restartedToday prevents
- * that. It is set to true immediately before ESP.restart() is called
- * and cleared back to false at 02:00:00 so the window is re-armed
- * for the following night.
- */
-bool restartedToday = false;
+
 
 /*
  * RATE RECOVERY COUNTER
@@ -834,7 +195,8 @@ bool controlledRecoveryActive = false;
  * ============================================================ */
 
 float ppmArray[5]  = {0,0,0,0,0};
-float timeArray[5] = {0,0,0,0,0};
+uint32_t timeArray[5] = {0,0,0,0,0};
+bool trendInitialized = false;
 
 int arrayLen = 5;
 
@@ -879,76 +241,17 @@ int  medianFillCount = 0;           // counts samples until first window is full
 int  medianConsensusCount = 0;      // consecutive cycles where raw agrees with median
 long lastComputedMedian = -1;       // median value from last cycle (for diagnostics)
 
-/* ============================================================
- * [NEW v6.7] LAYER 8 — STUCK SENSOR DETECTION
- *
- * The MH-Z19 always shows small natural variation in its
- * raw output even in a perfectly stable environment
- * (±5–15 ppm NDIR noise). If the integer raw reading is
- * identical for STUCK_THRESHOLD consecutive cycles, the
- * sensor is likely in a frozen/fault state.
- *
- * STUCK_THRESHOLD = 40 cycles × 5 s = 200 s ≈ 3.3 min.
- * This is long enough to not false-trigger on a genuinely
- * stable CO2 environment, yet fast enough to catch a
- * hardware fault before it causes prolonged bad data.
- *
- * On SENSOR_STUCK, the smoother holds its current value
- * (alpha effectively 0) and the watchdog will eventually
- * restart the device if the stuck condition persists.
- * ============================================================ */
+/* Exact PWM flatline is an advisory only, never a reset trigger. */
+#define STUCK_THRESHOLD         360   // 30 minutes at nominal 5 s; diagnostic only
+#define STUCK_MIN_DURATION_MS 1800000UL
 
-/* [v6.9 FIX 5] STUCK_THRESHOLD raised from 40 to 72 (6 min at 5s interval).
- *
- * Rationale:
- *   At low CO2 concentrations (~400 ppm, fresh outdoor air) the MH-Z19
- *   routinely outputs the same integer value for many consecutive cycles
- *   because its NDIR noise floor is smaller than 1 LSB at that end of
- *   the range. The original 40-cycle threshold (3.3 min) caused false
- *   SENSOR_STUCK alarms during normal stable-air operation at startup.
- *
- *   72 cycles (~6 min) is still fast enough to catch a genuine hardware
- *   freeze (PWM signal loss, sensor power fault) well within a reasonable
- *   detection window, while avoiding false positives in stable air.
- *
- * STUCK_LOW_CO2_THRESHOLD:
- *   Stuck detection is additionally suppressed when the smoothed CO2 level
- *   is below this value (420 ppm, lowered from 500 in v6.11). Integer
- *   repetition in true fresh air (~390-415 ppm) is physically normal
- *   behaviour for this sensor and must not be flagged as a fault.
- *   Detection resumes once the level rises above the threshold.
- *   See v6.11 comment block below for full rationale.
- */
-#define STUCK_THRESHOLD          72   // cycles of identical reading → stuck (6 min)
-
-/* [v6.11] STUCK_LOW_CO2_THRESHOLD lowered from 500 to 420 ppm.
- *
- * Rationale:
- *   The original 500 ppm guard suppressed stuck detection across the
- *   entire fresh-air operating range. In practice a genuinely frozen
- *   PWM signal also reads ~390 ppm (the MH-Z19 default/reset output)
- *   and was therefore invisible to stuck detection — confirmed by a
- *   real-world incident where the sensor was locked at 390 ppm and
- *   did not respond to a breath test (expected spike to 2000+ ppm).
- *   Only a power cycle resolved it.
- *
- *   420 ppm is tight enough to cover only the true NDIR noise floor
- *   (genuine fresh outdoor air, ~390-415 ppm) while allowing stuck
- *   detection to fire at any level where a real CO2 change should
- *   be visible. A breath test produces >1000 ppm delta which will
- *   immediately break the stuck counter regardless of this guard.
- */
 #define STUCK_LOW_CO2_THRESHOLD 420   // ppm below which stuck detection is suppressed
 
 long  prevRawForStuck  = -1;        // raw reading in the previous cycle
 int   stuckCounter     = 0;         // consecutive identical reading counter
+unsigned long stuckSince = 0;       // monotonic elapsed time of identical raw readings
 bool  sensorStuck      = false;     // true once STUCK_THRESHOLD reached
 
-/* [v6.9 FIX 1] Separate latched flag for the stuck condition so that
- * sensorStuck and faultLatched are tracked independently and do not
- * overwrite each other's diagState. See FIX 1 comment in the header.
- */
-bool  sensorStuckLatched = false;   // latched once sensorStuck is confirmed
 
 /* ============================================================
  * [NEW v6.7] LAYER 9 — FAULT LATCHING
@@ -1007,42 +310,7 @@ float adaptiveAlpha     = 0.30f;    // current cycle smoothing alpha
 
 unsigned long lastValidReadingTime = 0; // millis() of last accepted measurement
 
-/* ============================================================
- * [NEW v6.13] LAYER 12 — UART SENSOR OFFSET FAULT DETECTION
- *
- * These constants and variables control the automatic
- * detection and recovery of the MH-Z19 internal baseline
- * offset fault. See LAYER 12 comment block in the header
- * for full rationale and recovery sequence description.
- * ============================================================ */
-
-/* PPM level above which both PWM and UART must sit to
- * suspect an offset fault. Chosen above all plausible
- * real indoor CO2 levels without active fire or unusual
- * source (1200 ppm is the ventilate-urgently threshold).
- * If room CO2 can genuinely reach this level in your use
- * case, raise to 1500 or 1800. */
-#define OFFSET_FAULT_PPM_THRESHOLD    1200  // ppm — both channels must exceed this
-
-/* Daily minimum must be below this to confirm the room
- * had clean air recently. If dailyMinPPM is also high,
- * the room may genuinely have elevated CO2 (e.g. poor
- * ventilation all day) and we should not reset the sensor. */
-#define OFFSET_FAULT_BASELINE_MAX      650  // ppm — daily min must be below this
-
-/* Number of consecutive 5-second cycles the fault condition
- * must be sustained before a soft reset is sent.
- * 6 cycles = 30 seconds: enough to rule out a real breath
- * spike (which typically peaks and falls within 15 s). */
-#define OFFSET_FAULT_CONFIRM_CYCLES      6  // cycles before reset is triggered
-
-/* Maximum number of soft resets to attempt before
- * escalating to ESP.restart(). If the sensor does not
- * recover after this many resets it may need a true
- * power cycle (unplug/replug the sensor 5V supply). */
-#define OFFSET_FAULT_MAX_RESETS          3  // soft resets before ESP restart
-
-int  offsetFaultCounter   = 0;     // consecutive cycles above threshold
+/* Sensor reset bookkeeping. */
 int  offsetResetCount     = 0;     // total soft resets sent this session
 bool offsetRecoveryActive = false; // true while waiting for post-reset stabilization
 unsigned long offsetResetTime = 0; // millis() when last soft reset was sent
@@ -1085,8 +353,6 @@ void connectToWiFi()
 
   Serial.print("IP: ");
   Serial.println(WiFi.localIP());
-
-  Blynk.config(auth, server, MY_BLYNK_PORT);
 
   if (Blynk.connect(8000))
   {
@@ -1426,9 +692,8 @@ void setABC(bool enable)
  * [NEW v6.13] SEND SOFT RESET COMMAND VIA UART
  * ============================================================
  *
- * Sends the MH-Z19 soft-reset command which restarts the
- * sensor internal MCU and clears its baseline offset state
- * without cutting power to the sensor.
+ * Sends the MH-Z19 soft-reset command without cutting power.
+ * The device gives no acknowledgment and recovery is not guaranteed.
  *
  * The sensor goes silent for approximately 3-5 seconds after
  * receiving this command, then resumes normal PWM and UART
@@ -1449,8 +714,63 @@ void setABC(bool enable)
  *
  * ============================================================ */
 
+// Adaptive detector: fixed-size state, once-per-minute processing, no library.
+static CO2Health health;
+static const unsigned long HEALTH_RESET_WARMUP = 180000UL;
+static bool resetComparison = false, resetComparisonStarted = false;
+static float resetBefore = 0;
+static unsigned long resetCompareStart = 0;
+static uint32_t resetCompareSum = 0;
+static uint16_t resetCompareCount = 0;
+static bool softResetSeenThisBoot = false;
+static unsigned long lastSoftResetMs = 0;
+
+// RTC user words 112..115 are reserved for this sketch's restart guards.
+// Survives software resets; power removal may erase RTC data.
+struct HealthRtc { uint32_t magic, lastSoftEpoch, dailyDay, check; };
+static HealthRtc healthRtc;
+static bool healthRtcAvailable = false;
+static const uint32_t HEALTH_RTC_MAGIC = 0x484C5431UL;
+static uint32_t healthRtcCheck(uint32_t magic, uint32_t lastSoft, uint32_t dailyDay) { return magic ^ lastSoft ^ dailyDay ^ 0x6C19A5E3UL; }
+static bool healthSaveRtc() {
+  healthRtc.check=healthRtcCheck(healthRtc.magic,healthRtc.lastSoftEpoch,healthRtc.dailyDay);
+  healthRtcAvailable=ESP.rtcUserMemoryWrite(112, (uint32_t*)&healthRtc, sizeof(healthRtc));
+  return healthRtcAvailable;
+}
+static void healthLoadRtc() {
+  HealthRtc r;
+  bool ok=ESP.rtcUserMemoryRead(112,(uint32_t*)&r,sizeof(r));
+  if(ok && r.magic==HEALTH_RTC_MAGIC && r.check==healthRtcCheck(r.magic,r.lastSoftEpoch,r.dailyDay)) {
+    healthRtc=r; healthRtcAvailable=true;
+  } else {
+    healthRtc.magic=HEALTH_RTC_MAGIC; healthRtc.lastSoftEpoch=0; healthRtc.dailyDay=0;
+    healthRtcAvailable=healthSaveRtc();
+  }
+}
+static bool healthClockValid() {
+  return timeClient.isTimeSet() && (uint32_t)timeClient.getEpochTime() >= CH_MIN_VALID_EPOCH;
+}
+static bool healthAutoResetAllowed() {
+  if (!healthRtcAvailable || !healthClockValid()) return false;
+  if (softResetSeenThisBoot && (unsigned long)(millis()-lastSoftResetMs) < CH_COOLDOWN_SECONDS*1000UL) return false;
+  return ch_cooldown_allowed((uint32_t)timeClient.getEpochTime(),healthRtc.lastSoftEpoch);
+}
+static void healthRememberSoftReset() {
+  softResetSeenThisBoot=true; lastSoftResetMs=millis();
+  if(healthRtcAvailable && healthClockValid()) {
+    healthRtc.lastSoftEpoch=(uint32_t)timeClient.getEpochTime();
+    if(!healthSaveRtc()) Serial.println("[HEALTH] RTC write failed; automatic reset disabled");
+  }
+}
+
 void sendSoftResetUART()
 {
+  // Snapshot before manual reset; compare only after warm-up and fresh samples.
+  resetBefore = lastUartPPM >= 0 ? (float)lastUartPPM : (firstStepDone ? smoothPPM : -1);
+  resetComparison = resetBefore >= 0;
+  resetComparisonStarted = false; resetCompareStart = 0; resetCompareSum = 0; resetCompareCount = 0;
+  ch_init(&health);
+  healthRememberSoftReset();
   byte cmd[9] = {
     0xFF, 0x01, 0x8D,
     0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1466,7 +786,6 @@ void sendSoftResetUART()
   offsetResetCount++;
   offsetResetTime      = millis();
   offsetRecoveryActive = true;
-  offsetFaultCounter   = 0;
 
   diagState = "OFFSET_RECOVERY";
 
@@ -1493,13 +812,15 @@ void sendSoftResetUART()
   faultLatched                = false;
   medianConsensusCount        = 0;
   sensorStuck                 = false;
-  sensorStuckLatched          = false;
   stuckCounter                = 0;
   prevRawForStuck             = -1;
   lastComputedMedian          = -1;
   medianReady                 = false;
   medianFillCount             = 0;
   medianIdx                   = 0;
+  trendInitialized            = false;
+  lrCoef[0]                   = 0;
+  lrCoef[1]                   = 0;
 
   /* Re-initialize median buffer to safe baseline */
   for (int i = 0; i < MEDIAN_WINDOW; i++)
@@ -1511,125 +832,50 @@ void sendSoftResetUART()
   Serial.println("[OFFSET] firmware state reset for clean recovery");
 }
 
-/* ============================================================
- * [NEW v6.13] CHECK OFFSET FAULT CONDITION
- * ============================================================
- *
- * Called every cycle from sendUptime() after UART reading
- * is available. Evaluates whether all fault criteria are
- * met and triggers sendSoftResetUART() when confirmed.
- *
- * Parameters:
- *   pwmPPM  — current smoothPPM (PWM-derived, smoothed)
- *   uartPPM — current lastUartPPM (-1 if UART not connected)
- *
- * ============================================================ */
-
-void checkOffsetFault(float pwmPPM, long uartPPM)
-{
-  /* UART must be connected and returning a valid reading.
-   * Without UART we cannot distinguish offset fault from
-   * real high CO2, so detection is skipped. */
-  if (uartPPM < 0)
+// Evaluate raw UART/PWM data before smoothing. Both outputs come from one sensor;
+// agreement checks the paths, not the truth of the concentration.
+void checkOffsetFault(long pwmRaw, long uartPPM, float temperature, float relativeHumidity) {
+  unsigned long now=millis();
+  if(resetComparison && uartPPM>=0 && pwmRaw>=0) {
+    if(!resetComparisonStarted) { resetComparisonStarted=true; resetCompareStart=now; }
+    resetCompareSum+=(uint32_t)uartPPM;
+    if(resetCompareCount<65535) ++resetCompareCount;
+    if((unsigned long)(now-resetCompareStart)>=300000UL) {
+      Serial.print("[HEALTH] reset comparison pre="); Serial.print(resetBefore,1);
+      if(resetCompareCount>=30) { Serial.print(" post_mean="); Serial.print((float)resetCompareSum/resetCompareCount,1); }
+      else Serial.print(" insufficient valid samples");
+      Serial.println("; change is not proof of sensor accuracy");
+      resetComparison=false;
+    }
+  }
+  bool envValid=!isnan(temperature)&&!isnan(relativeHumidity);
+  unsigned long started=micros();
+  bool sampled=ch_observe(&health,(uint32_t)now,(int)uartPPM,(int)pwmRaw,temperature,relativeHumidity,envValid);
+  unsigned long computeUs=(unsigned long)(micros()-started);
+  if(!sampled) return;
+  Serial.print("[HEALTH] state="); Serial.print((int)health.state);
+  Serial.print(" samples="); Serial.print(health.count);
+  Serial.print(" baseline="); Serial.print(health.pre_step,1);
+  Serial.print(" step="); Serial.print(health.step_size,1);
+  Serial.print(" noise="); Serial.print(health.noise,1);
+  Serial.print(" range30="); Serial.print(health.range30,1);
+  Serial.print(" auto_min_ppm="); Serial.print(CH_AUTO_RESET_MIN_PPM,0);
+  Serial.print(" env_support="); Serial.print(health.support);
+  Serial.print(" evaluate_us="); Serial.print(computeUs);
+  Serial.print(" free_heap="); Serial.println(ESP.getFreeHeap());
+  if(!health.ready) return;
+  if(!healthAutoResetAllowed()) {
+    Serial.println("[HEALTH] confirmed pattern; reset inhibited by clock/RTC/cooldown");
     return;
-
-  /* Skip during post-reset stabilization period (10 s).
-   * The sensor needs time to warm up after soft reset
-   * before its output is meaningful again. */
-  if (offsetRecoveryActive)
-  {
-    if ((millis() - offsetResetTime) < 10000UL)
-    {
-      /* Still in stabilization window — do nothing */
-      return;
-    }
-    else
-    {
-      /* Stabilization complete */
-      offsetRecoveryActive = false;
-
-      Serial.println("[OFFSET] post-reset stabilization complete");
-    }
   }
-
-  /* --------------------------------------------------------
-   * DETECTION CRITERIA:
-   *
-   * 1. Both PWM and UART are above the threshold.
-   *    If only one channel is high, it may be a single-
-   *    channel measurement artifact rather than a sensor
-   *    internal fault.
-   *
-   * 2. Daily minimum was low — room was genuinely clean
-   *    earlier today. This rules out sustained real high
-   *    CO2 from poor ventilation or other real sources.
-   *
-   * 3. Fault has persisted for enough consecutive cycles
-   *    to rule out a real transient spike (breath test etc).
-   * -------------------------------------------------------- */
-
-  bool bothChannelsHigh =
-      (pwmPPM  >= (float)OFFSET_FAULT_PPM_THRESHOLD) &&
-      (uartPPM >= (long)OFFSET_FAULT_PPM_THRESHOLD);
-
-  bool baselineWasLow =
-      (dailyMinPPM < (float)OFFSET_FAULT_BASELINE_MAX);
-
-  if (bothChannelsHigh && baselineWasLow)
-  {
-    offsetFaultCounter++;
-
-    Serial.print("[OFFSET] fault counter=");
-    Serial.print(offsetFaultCounter);
-    Serial.print("/");
-    Serial.println(OFFSET_FAULT_CONFIRM_CYCLES);
-
-    if (offsetFaultCounter >= OFFSET_FAULT_CONFIRM_CYCLES)
-    {
-      diagState = "OFFSET_FAULT";
-
-      Serial.print("[OFFSET] fault confirmed — PWM=");
-      Serial.print((long)pwmPPM);
-      Serial.print(" UART=");
-      Serial.print(uartPPM);
-      Serial.print(" dailyMin=");
-      Serial.println((long)dailyMinPPM);
-
-      if (offsetResetCount < OFFSET_FAULT_MAX_RESETS)
-      {
-        /* Attempt soft reset via UART */
-        sendSoftResetUART();
-      }
-      else
-      {
-        /* Soft resets exhausted — escalate to ESP restart.
-         * The sensor stays powered; only the ESP reboots.
-         * If the sensor itself needs a true power cycle,
-         * that requires manual intervention. */
-        Serial.print("[OFFSET] max resets (");
-        Serial.print(OFFSET_FAULT_MAX_RESETS);
-        Serial.println(") reached — escalating to ESP.restart()");
-
-        Serial.flush();
-        delay(200);
-        ESP.restart();
-      }
-    }
-  }
-  else
-  {
-    /* Condition not met or one channel is back to normal:
-     * reset the counter so fresh consecutive cycles are
-     * required before the next reset is triggered. */
-    if (offsetFaultCounter > 0)
-    {
-      Serial.print("[OFFSET] counter reset (was ");
-      Serial.print(offsetFaultCounter);
-      Serial.println(")");
-
-      offsetFaultCounter = 0;
-    }
-  }
+  // Persist the guard BEFORE commanding reset; never reset if storage fails.
+  healthRtc.lastSoftEpoch=(uint32_t)timeClient.getEpochTime();
+  if(!healthSaveRtc()) { Serial.println("[HEALTH] reset inhibited: RTC write failed"); return; }
+  Serial.print("[HEALTH] automatic soft reset: step="); Serial.print(health.step_size,1);
+  Serial.print(" baseline="); Serial.print(health.pre_step,1);
+  Serial.print(" age_minutes="); Serial.print((unsigned long)(now-health.candidate_ms)/60000UL);
+  Serial.print(" quiet_minutes="); Serial.println((unsigned long)(now-health.quiet_ms)/60000UL);
+  sendSoftResetUART();
 }
 
 BLYNK_WRITE(V20)
@@ -1785,6 +1031,12 @@ bool detectABCDisturbance(float rawPPM)
 
 void updateArray()
 {
+  if (!trendInitialized) {
+    uint32_t now=millis();
+    for (int i=0; i<arrayLen; ++i) { ppmArray[i]=smoothPPM; timeArray[i]=now; }
+    trendInitialized=true;
+    return;
+  }
   for (int i = 0; i < arrayLen - 1; i++)
   {
     ppmArray[i]  = ppmArray[i + 1];
@@ -1799,7 +1051,7 @@ void updateArray()
  * LINEAR REGRESSION
  * ============================================================ */
 
-void simpLinReg(float* x, float* y, float* lrCoef, int n)
+void simpLinReg(uint32_t* x, float* y, float* lrCoef, int n)
 {
   float sum_x  = 0;
   float sum_y  = 0;
@@ -1808,10 +1060,12 @@ void simpLinReg(float* x, float* y, float* lrCoef, int n)
 
   for (int i = 0; i < n; i++)
   {
-    sum_x  += x[i];
+    // Relative timestamps avoid float precision loss after hours of uptime.
+    float relativeX = (float)(int32_t)(x[i] - x[n-1]);
+    sum_x  += relativeX;
     sum_y  += y[i];
-    sum_xy += x[i] * y[i];
-    sum_xx += x[i] * x[i];
+    sum_xy += relativeX * y[i];
+    sum_xx += relativeX * relativeX;
   }
 
   float denom = (n * sum_xx - sum_x * sum_x);
@@ -1922,7 +1176,7 @@ float getAdaptiveRateLimit()
 
   /* Wider when strong downward trend detected:
    * active ventilation can drop CO2 faster than usual */
-  if (lrCoef[0] < -0.5f)
+  if (lrCoef[0] < -0.01f)
     return 700.0f;
 
   /* Conservative after fault recovery:
@@ -1987,26 +1241,35 @@ void sendTelemetryHeartbeat()
 
 void sendUptime()
 {
-  if (WiFi.status() != WL_CONNECTED)
-  {
-    diagState = "WIFI_LOST";
-
-    connectToWiFi();
+  // Retry without blocking sensor processing for seconds on every cycle.
+  static unsigned long lastNetworkAttempt=0;
+  static bool attemptedNetwork=false;
+  bool retryDue=!attemptedNetwork || (unsigned long)(millis()-lastNetworkAttempt)>=30000UL;
+  if(WiFi.status()!=WL_CONNECTED) {
+    diagState="WIFI_LOST";
+    if(retryDue) { attemptedNetwork=true; lastNetworkAttempt=millis(); WiFi.begin(ssid,pass); }
+  } else if(!Blynk.connected()) {
+    diagState="BLYNK_LOST";
+    if(retryDue) { attemptedNetwork=true; lastNetworkAttempt=millis(); if(Blynk.connect(250)) diagState="OK_RECOVERED"; }
   }
 
-  if (!Blynk.connected())
-  {
-      diagState = "BLYNK_LOST";
-
-      if (Blynk.connect(4000))
-      {
-        diagState = "OK_RECOVERED";
-
-        Serial.println("[WiFi] Blynk recovered");
-      }
+  // Avoid a one-second NTP timeout on every five-second cycle if NTP is down.
+  static unsigned long lastNtpAttempt=0;
+  static bool attemptedNtp=false;
+  if(WiFi.status()==WL_CONNECTED && (!attemptedNtp || (unsigned long)(millis()-lastNtpAttempt)>=60000UL)) {
+    attemptedNtp=true; lastNtpAttempt=millis(); timeClient.update();
   }
 
-  timeClient.update();
+  if (offsetRecoveryActive) {
+    if ((unsigned long)(millis() - offsetResetTime) < HEALTH_RESET_WARMUP) {
+      // Do not publish reset defaults as measurements; server retains last value.
+      Blynk.virtualWrite(VirtualPinMSG, "Sensor warming up [OFFSET_RECOVERY]");
+      return;
+    }
+    offsetRecoveryActive = false;
+    lastValidReadingTime = millis();
+    Serial.println("[HEALTH] provisional post-reset warm-up complete");
+  }
 
   h = dht.readHumidity();
   t = dht.readTemperature();
@@ -2026,6 +1289,7 @@ void sendUptime()
   }
 
   long rawPPM = readCO2PWM();
+  const long pwmRawForHealth = rawPPM;
 
   /* --------------------------------------------------------
    * [NEW v6.7] LAYER 7 — Add raw reading to median buffer.
@@ -2042,25 +1306,7 @@ void sendUptime()
     addToMedianBuffer(rawPPM);
   }
 
-  /* --------------------------------------------------------
-   * [NEW v6.7] LAYER 8 — Stuck sensor detection.
-   *
-   * Compare current raw reading to previous raw reading.
-   * If identical for STUCK_THRESHOLD cycles, flag stuck.
-   * Reset counter if the value changes at all.
-   * Only runs on valid readings (rawPPM >= 0).
-   *
-   * [v6.9 FIX 5] Stuck detection is suppressed when smoothPPM
-   * is below STUCK_LOW_CO2_THRESHOLD (500 ppm). At fresh-air
-   * concentrations the MH-Z19 legitimately outputs the same
-   * integer value for many consecutive cycles due to NDIR
-   * noise being smaller than 1 LSB in that range. Detecting
-   * a "stuck" condition there would be a false alarm.
-   *
-   * [v6.9 FIX 1] sensorStuckLatched is a separate flag from
-   * faultLatched so that the two failure modes do not
-   * overwrite each other's diagState. See header FIX 1.
-   * -------------------------------------------------------- */
+  // Exact flatline is diagnostic only; valid readings still feed the watchdog.
   if (rawPPM >= 0)
   {
     /* [v6.9 FIX 5] Only run stuck detection above the low-CO2 guard */
@@ -2068,16 +1314,16 @@ void sendUptime()
 
     if (stuckDetectionEnabled && rawPPM == prevRawForStuck)
     {
-      stuckCounter++;
+      if (stuckCounter == 0) stuckSince = millis();
+      if (stuckCounter < STUCK_THRESHOLD) stuckCounter++;
 
-      if (stuckCounter >= STUCK_THRESHOLD && !sensorStuck)
+      if ((unsigned long)(millis() - stuckSince) >= STUCK_MIN_DURATION_MS && !sensorStuck)
       {
         sensorStuck        = true;
-        sensorStuckLatched = true;  // [v6.9 FIX 1] latch independently of faultLatched
 
         diagState = "SENSOR_STUCK";
 
-        Serial.print("[STUCK] sensor frozen at ");
+        Serial.print("[STUCK] possible flatline at ");
         Serial.print(rawPPM);
         Serial.print(" ppm for ");
         Serial.print(stuckCounter);
@@ -2091,7 +1337,6 @@ void sendUptime()
       if (sensorStuck)
       {
         sensorStuck        = false;
-        sensorStuckLatched = false;  // [v6.9 FIX 1] clear independent latch
         stuckCounter       = 0;
 
         Serial.println("[STUCK] sensor recovered");
@@ -2104,58 +1349,19 @@ void sendUptime()
 
     prevRawForStuck = rawPPM;
   }
-
-  /* --------------------------------------------------------
-   * If sensor is stuck, treat current reading as invalid
-   * so the smoother holds its last good value.
-   *
-   * [v6.9 FIX 1] The stuck condition is now kept separate from
-   * the general fault latch path below. consecutiveFaults is
-   * NOT incremented while sensorStuckLatched is true, so that
-   * a stuck sensor cannot inadvertently trigger or sustain
-   * faultLatched and overwrite diagState = "SENSOR_STUCK"
-   * with diagState = "FAULT_LATCHED".
-   * -------------------------------------------------------- */
-  if (sensorStuck)
+  else
   {
-    rawPPM = -1;
+    // Missing pulses are not evidence of an uninterrupted flatline.
+    stuckCounter = 0;
+    prevRawForStuck = -1;
+    sensorStuck = false;
   }
 
-  /*
-  * HARD CLAMP
-  *
-  * MH-Z19 should never jump from fresh-air
-  * levels to 5000 ppm in one sample indoors.
-  */
-
-  if (rawPPM > 3000 && lastValidPPM < 1200)
-  {
-    Serial.println("[SANITY] impossible spike rejected");
-
-    rawPPM = -1;
-  }
-
+  // Large valid measurements pass to the existing median/rate consensus.
+  // The old >3000 clamp could permanently reject real sustained high CO2.
   bool validMeasurement = (rawPPM >= 0);
 
-  /* --------------------------------------------------------
-   * [NEW v6.7] LAYER 9 — Fault latch counter update.
-   *
-   * Increment consecutiveFaults on bad readings.
-   * Increment consecutiveGood on valid readings.
-   * Latch on FAULT_LATCH_COUNT bad, clear on
-   * FAULT_CLEAR_COUNT good.
-   * totalFaultCount is a lifetime counter for long-term
-   * diagnostics and never resets after boot.
-   *
-   * [v6.9 FIX 1] When sensorStuckLatched is true the raw
-   * reading has already been set to -1 (invalid) above, but
-   * the cause is a stuck sensor rather than a random fault.
-   * We do NOT increment consecutiveFaults in that case so
-   * that the fault latch cannot fire and overwrite diagState
-   * "SENSOR_STUCK" with "FAULT_LATCHED". The stuck condition
-   * has its own independent recovery path (value changes →
-   * sensorStuck clears → stuck flag cleared above).
-   * -------------------------------------------------------- */
+  // Fault latching applies to invalid measurements, not a flatline suspicion.
   if (validMeasurement)
   {
     consecutiveGood++;
@@ -2169,7 +1375,7 @@ void sendUptime()
       Serial.println("[FAULT] latch cleared");
     }
   }
-  else if (!sensorStuckLatched)   // [v6.9 FIX 1] skip fault counter for stuck-sensor invalids
+  else
   {
     consecutiveFaults++;
     consecutiveGood = 0;
@@ -2193,14 +1399,6 @@ void sendUptime()
       Serial.println(" consecutive faults");
     }
   }
-  else
-  {
-    /* sensorStuckLatched is true: reading is invalid due to stuck
-     * sensor. Counters are left unchanged. diagState is already
-     * "SENSOR_STUCK" from the detection block above. */
-    consecutiveGood = 0;  // do not accumulate good-run while stuck
-  }
-
   /* --------------------------------------------------------
    * [NEW v6.7] LAYER 10 — Get adaptive rate-of-change limit.
    *
@@ -2576,7 +1774,8 @@ void sendUptime()
 
   Blynk.virtualWrite(10, smoothTemp);
   Blynk.virtualWrite(11, smoothHum);
-  Blynk.virtualWrite(12, smoothPPM);
+  // Never publish the 400 ppm initializer if PWM has not produced a valid value.
+  if (firstStepDone) Blynk.virtualWrite(12, smoothPPM);
 
   /* --------------------------------------------------------
    * [NEW v6.12] WIFI RSSI — signal strength in dBm.
@@ -2610,7 +1809,7 @@ void sendUptime()
 
   lastUartPPM = readCO2UART();
 
-  if (lastUartPPM >= 0)
+  if (lastUartPPM >= 0 && firstStepDone)
   {
     Blynk.virtualWrite(13, lastUartPPM);
 
@@ -2623,15 +1822,16 @@ void sendUptime()
   }
 
   /* --------------------------------------------------------
-   * [NEW v6.13] LAYER 12 — Offset fault detection.
+   * LAYER 12 — Adaptive offset fault detection.
    *
-   * Called after UART read so both PWM (smoothPPM) and
-   * UART (lastUartPPM) values are available for comparison.
-   * checkOffsetFault() returns immediately if UART is not
-   * connected (lastUartPPM == -1) so this is safe even
-   * when running without UART wired.
+   * Evaluated once per minute on the raw PWM and UART paths.
+   * Invalid, missing or strongly disagreeing channels inhibit recovery.
    * -------------------------------------------------------- */
-  checkOffsetFault(smoothPPM, lastUartPPM);
+  checkOffsetFault(pwmRawForHealth, lastUartPPM, t, h);
+  if (offsetRecoveryActive) diagState = "OFFSET_RECOVERY";
+  else if (health.state >= CH_SUSPECT && diagState.startsWith("OK")) diagState = "OFFSET_SUSPECT";
+  else if (sensorStuck && diagState.startsWith("OK")) diagState = "FLATLINE_SUSPECT";
+  finalMsg = userMsg + " [" + diagState + "]";
 
   Blynk.virtualWrite(21, abcEnabled ? 1 : 0);
 
@@ -2657,6 +1857,9 @@ void sendUptime()
 
   Serial.println();
   Serial.println("===================================");
+
+  Serial.print("FW   : ");
+  Serial.println(FIRMWARE_VERSION);
 
   Serial.print("TEMP : ");
   Serial.println(smoothTemp);
@@ -2751,9 +1954,7 @@ void sendUptime()
 
   /* [NEW v6.13] Offset fault diagnostic fields */
 
-  Serial.print("OFST : ");           // offset fault cycle counter / total resets sent
-  Serial.print(offsetFaultCounter);
-  Serial.print(" cycles / ");
+  Serial.print("OFST : automatic detector enabled; ");
   Serial.print(offsetResetCount);
   Serial.print(" resets");
   if (offsetRecoveryActive)
@@ -2765,51 +1966,18 @@ void sendUptime()
   if (counterLoos < 10)
     counterLoos++;
 
-  /* --------------------------------------------------------
-   * [v6.9 FIX 7] Daily restart re-entry guard.
-   *
-   * restartedToday is cleared at 02:00:00 each night so the
-   * window is re-armed for the following night. It is set to
-   * true immediately before ESP.restart() so that if the
-   * device reboots and comes back up before the 02:01 window
-   * closes, it does not restart a second time on the same night.
-   *
-   * The original 16-second window (seconds 2–17) at 02:01 is
-   * preserved. If NTP is unavailable the time never reaches
-   * 02:01 and no restart occurs (unchanged behaviour).
-   * -------------------------------------------------------- */
-  if (
-      timeClient.getHours()   == 2 &&
-      timeClient.getMinutes() == 0 &&
-      timeClient.getSeconds() == 0
-     )
-  {
-    /* Re-arm the nightly window one minute before it opens */
-    if (restartedToday)
-    {
-      restartedToday = false;
-      Serial.println("[DAILY] restart window re-armed for tonight");
+  // Retain the existing nightly reboot, but persist its day before restart.
+  // The previous RAM-only flag was cleared by ESP.restart() and could loop.
+  if (!health.candidate && !offsetRecoveryActive && healthRtcAvailable && healthClockValid() && timeClient.getHours()==2 &&
+      timeClient.getMinutes()==1 && timeClient.getSeconds()>1 && timeClient.getSeconds()<18) {
+    uint32_t today=(uint32_t)timeClient.getEpochTime()/86400UL;
+    if (healthRtc.dailyDay!=today) {
+      healthRtc.dailyDay=today;
+      if(healthSaveRtc()) { Serial.println("[DAILY] scheduled restart"); Serial.flush(); delay(50); ESP.restart(); }
+      else Serial.println("[DAILY] skipped: unable to persist restart guard");
     }
   }
 
-  if (
-      !restartedToday              &&
-      timeClient.getHours()   == 2 &&
-      timeClient.getMinutes() == 1 &&
-      timeClient.getSeconds() > 1 &&
-      timeClient.getSeconds() < 18
-     )
-  {
-    Serial.println("*** DAILY RESTART ***");
-
-    restartedToday = true;   // [v6.9 FIX 7] prevent second restart in same window
-
-    Serial.flush();          // ensure the log line is visible before reboot
-
-    delay(50);
-
-    ESP.restart();
-  }
 }
 
 /* ============================================================
@@ -2824,6 +1992,8 @@ void setup()
 
   Serial.println();
   Serial.println("===== BOOT START =====");
+  Serial.print("Firmware version: ");
+  Serial.println(FIRMWARE_VERSION);
 
   /* [NEW v6.8] Initialise SoftwareSerial for MH-Z19 UART.
    * Must be called before the first sendUptime() runs.
@@ -2856,8 +2026,10 @@ void setup()
 
   dht.begin();
 
+  Blynk.config(auth, server, MY_BLYNK_PORT);
   connectToWiFi();
-
+  ch_init(&health);
+  healthLoadRtc();
   timeClient.begin();
 
   lastDailyReset = millis();
@@ -2889,7 +2061,7 @@ void setup()
 
 void loop()
 {
-  Blynk.run();
+  if (Blynk.connected()) Blynk.run();
 
   timer.run();
 }

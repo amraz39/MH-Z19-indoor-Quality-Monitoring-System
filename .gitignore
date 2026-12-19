@@ -8,6 +8,7 @@ backup/
 venv/
 .venv/
 *.h
+!co2_health.h
 *.OLD
 *.ico
 build/
@@ -17,3 +18,5 @@ blynk_history_*.csv
 *.service
 blynk_history_*.txt
 HOW_TO_*.txt
+# Runtime diagnostics contain Blynk credentials and must remain local.
+/engineering_log.txt
