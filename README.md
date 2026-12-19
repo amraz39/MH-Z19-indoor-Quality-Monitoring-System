@@ -1,3 +1,21 @@
+## Autonomous CO2 health monitor (current firmware)
+
+The device evaluates raw MH-Z19 UART and PWM once per minute using the fixed-size `co2_health.h` module. No additional Arduino library, dashboard change, V24 input or manual ventilation indication is required. PWM and UART are two outputs from the same sensor; their agreement verifies communication paths, not the true CO2 level. The existing display and Blynk virtual pins remain in use.
+
+A high CO2 value alone never triggers a reset. Automatic offset suspicion and recovery require the most recent five one-minute UART samples to average at least 1,500 ppm; values below this floor cannot initiate or trigger this recovery. The detector first learns the short-term variation, then watches for an upward step of at least 250 ppm over approximately 15 minutes. A candidate must remain at least 200 ppm above its pre-step baseline, and its recent 30-minute range and trend must remain small. Normally it requires 120 minutes since the step and 90 minutes of sustained low movement. A significant change in temperature or calculated absolute humidity in either direction provides optional supporting context and reduces those minimums to 90 and 60 minutes respectively. These thresholds are initial settings in `co2_health.h`, not verified fault probabilities. A substantial fall, ongoing rise, invalid/missing or strongly disagreeing UART/PWM data inhibits recovery; a data gap clears the candidate. The floor applies to automatic CO2-sensor soft resets only; manual sensor reset, the existing ESP8266 watchdog and the nightly restart are separate.
+
+After sufficient evidence the ESP8266 sends one MH-Z19 soft-reset command. Automatic recovery requires a valid NTP time and writable RTC memory. The firmware stores the last soft-reset time in RTC user words 112-115 and enforces 12 hours between automatic attempts, including across software restarts. A full power loss can erase RTC memory. Manual V22 reset remains available and also starts the cooldown when time is available. The retained nightly ESP restart is guarded in RTC memory and skipped while a candidate is active, avoiding a restart loop or interruption of an active investigation. It clears the in-memory learned history when it runs.
+
+After a sensor reset, CO2 publishing pauses for a provisional 3-minute warm-up; the existing dashboard can show a cached value during that interval. A five-minute post-reset UART average is logged against the pre-reset value when enough readings are available. A drop after reset is not proof of which value was correct. Raw UART/PWM comparison cannot replace an independent reference sensor.
+
+Historical reference: in the July 2, 2026 engineering log archived at Git commit `51705ae`, UART was about 871 ppm at 21:54:58 and 1,795 ppm at 21:55:58. It then oscillated roughly between 1,770 and 1,860 ppm through 22:30. The saved CSV resumes the next morning after a long gap, so it does not establish when or why the value fell. The regression test includes recorded one-minute UART samples followed by a clearly identified synthetic continuation; it is not proof that the original high reading was faulty.
+
+Offline simulations are in `tests/test_co2_health.c` and execute the same detector header used by the sketch. With a C99 compiler they can be built with `cc -std=c99 tests/test_co2_health.c -lm -o test_co2_health` and run as `./test_co2_health`. They cover rises, plateaus, a step followed by low variation, recovery, missing data, channel disagreement, both temperature directions, timer wrap and the cooldown function. The historical replay used smoothed data as a substitute for raw UART/PWM, so it is only an approximation.
+
+Serial output beginning `[HEALTH]` shows state, baseline, step, estimated noise, 30-minute range, automatic reset floor, supporting environmental change, detector execution time in microseconds and free heap. `OFFSET_SUSPECT` in the existing message means an offset-like sequence is being observed. `FLATLINE_SUSPECT` is advisory; it does not reject readings or by itself cause a watchdog restart. Wi-Fi/Blynk reconnection retries no longer block sensor processing for seconds on every cycle.
+
+This approach has an unavoidable ambiguity: a real abrupt CO2 rise followed by a sufficiently stable high plateau can look identical to an offset and can eventually lead to a reset. A slowly drifting fault without a qualifying step can be missed. Thresholds should be revisited against real device logs. Review the simulation results and device serial output before relying on autonomous recovery. Older sections below document historical versions and may describe superseded behavior.
+
 # MH-Z19 Engineering Air Quality Monitoring System
 
 A complete engineering-grade CO2 monitoring system based on:
@@ -141,7 +159,7 @@ The firmware implements a multi-layer protection architecture:
 | 9     | Fault latching                | Prevent rapid OK/FAULT state oscillation         |
 | 10    | Adaptive plausibility limits  | Context-aware rate and smoothing thresholds      |
 | 11    | Software watchdog restart     | Auto-restart after 5 min with no valid reading   |
-| 12    | Adding offset to measured val | Send 3 x soft-reset then ESP.restart()           |
+| 12    | Adaptive CO2 health monitor  | Guarded soft reset after persistent offset-like pattern |
 
 ---
 
@@ -169,7 +187,7 @@ The firmware appends diagnostic states to Slovak status messages.
 | `[RATE_RECOVERY]`   | Automatic deadlock recovery                       |
 | `[ABC_RECOVERY]`    | MH-Z19 ABC disturbance suppression                |
 | `[SENSOR_RECOVERY]` | Temporary fallback stabilization                  |
-| `[SENSOR_STUCK]`    | Sensor output frozen for 40 consecutive cycles    |
+| `[FLATLINE_SUSPECT]` | Identical PWM value for 30 minutes; advisory only |
 | `[FAULT_LATCHED]`   | Fault latch active — requires good reads to clear |
 | `[WATCHDOG]`        | No valid reading for 5 min — restart imminent     |
 | `[UART_CAL]`        | Zero calibration command just sent via UART       |
@@ -192,7 +210,7 @@ The firmware appends diagnostic states to Slovak status messages.
 | V13         | Write          | CO2 ppm (UART raw, cross-check) — written only on success  |
 | V20         | Read (handler) | Zero calibration trigger — write 1 to trigger              |
 | V21         | Read+Write     | ABC state — written each cycle; write 1=enable / 0=disable |
-| V22         | Write          | Soft reset — written to initial MH-Z19 soft reset that mimics off-on (clears memory and resets MCU); write 1=enable / 0=disable |
+| V22         | Write          | Manual sensor soft-reset trigger; write 1 (momentary) |
 
 > **V13 absence detection:** If the UART wires are not connected, V13 is never
 > written. The dashboard reads `None` for V13 and keeps calibration buttons
@@ -695,12 +713,7 @@ Benefits:
 
 ## Stuck Sensor Detection (Layer 8)
 
-If the raw integer ppm reading is identical for 40 consecutive cycles (~3.3 minutes)
-the sensor is declared stuck. The MH-Z19 always produces small natural NDIR variation
-(±5–15 ppm) in a stable environment, so a perfectly frozen reading indicates hardware fault.
-
-On `SENSOR_STUCK` the smoother holds its last value and the watchdog will restart the
-device if the condition persists.
+An identical raw PWM value above the existing low-CO2 guard for 30 minutes is flagged as a possible flatline. A flatline is diagnostic only: a stable real environment can also produce repeated integer readings. See the current health monitor update above.
 
 ## Fault Latching (Layer 9)
 
@@ -806,11 +819,13 @@ Dashboard (Windows EXE file):
 v2.8
 ```
 
-SensorValue6.ino (Firmware for Arduino IDE):
+SensorValue6.ino (firmware for Arduino IDE):
 
 ```text
-7/05/2026 by AM
+6.15.0
 ```
+
+The firmware prints its version at boot and in each serial diagnostic block. The version confirms the flashed firmware; changing this file does not update the board until it is uploaded.
 
 ---
 
