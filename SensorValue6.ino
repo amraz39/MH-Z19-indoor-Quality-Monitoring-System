@@ -5,7 +5,7 @@
  * Blynk platform/library: MIT licensed by its authors.
  */
 
-#define FIRMWARE_VERSION "6.15.0"
+#define FIRMWARE_VERSION "6.16.0"
 #define BLYNK_PRINT Serial
 
 #include "co2_health.h"
@@ -832,6 +832,21 @@ void sendSoftResetUART()
   Serial.println("[OFFSET] firmware state reset for clean recovery");
 }
 
+static const char *healthStateName(CHState state) {
+  switch (state) {
+    case CH_LEARNING: return "LEARN";
+    case CH_NORMAL: return "NORMAL";
+    case CH_SUSPECT: return "SUSPECT";
+    case CH_CONFIRMED: return "CONFIRMED";
+    default: return "UNKNOWN";
+  }
+}
+static const char *healthAdvisoryName(const CO2Health &s) {
+  if(s.count<30) return "LEARN";
+  if(s.advisory_suspect) return "SUSPECT";
+  if(s.advisory_tracking) return "WATCH";
+  return "IDLE";
+}
 // Evaluate raw UART/PWM data before smoothing. Both outputs come from one sensor;
 // agreement checks the paths, not the truth of the concentration.
 void checkOffsetFault(long pwmRaw, long uartPPM, float temperature, float relativeHumidity) {
@@ -861,6 +876,11 @@ void checkOffsetFault(long pwmRaw, long uartPPM, float temperature, float relati
   Serial.print(" range30="); Serial.print(health.range30,1);
   Serial.print(" auto_min_ppm="); Serial.print(CH_AUTO_RESET_MIN_PPM,0);
   Serial.print(" env_support="); Serial.print(health.support);
+  Serial.print(" advisory="); Serial.print(healthAdvisoryName(health));
+  Serial.print(" advisory_range30="); Serial.print(health.advisory_range30,1);
+  Serial.print(" advisory_trend30="); Serial.print(health.advisory_trend30,1);
+  Serial.print(" advisory_quiet_min="); Serial.print(health.advisory_quiet?(unsigned long)(now-health.advisory_quiet_ms)/60000UL:0UL);
+  Serial.print(" advisory_env="); Serial.print(health.advisory_env);
   Serial.print(" evaluate_us="); Serial.print(computeUs);
   Serial.print(" free_heap="); Serial.println(ESP.getFreeHeap());
   if(!health.ready) return;
@@ -1766,11 +1786,7 @@ void sendUptime()
                            "Pokracuj vo vetrani.";
   }
 
-  String finalMsg =
-      userMsg +
-      " [" +
-      diagState +
-      "]";
+  String finalMsg;
 
   Blynk.virtualWrite(10, smoothTemp);
   Blynk.virtualWrite(11, smoothHum);
@@ -1832,6 +1848,26 @@ void sendUptime()
   else if (health.state >= CH_SUSPECT && diagState.startsWith("OK")) diagState = "OFFSET_SUSPECT";
   else if (sensorStuck && diagState.startsWith("OK")) diagState = "FLATLINE_SUSPECT";
   finalMsg = userMsg + " [" + diagState + "]";
+  /* V3 is already displayed and logged by the existing dashboards. Keep the
+   * bounded summary independent of diagState and never include credentials. */
+  char healthBrief[112];
+  unsigned long advisoryMinutes=health.advisory_quiet?(unsigned long)(millis()-health.advisory_quiet_ms)/60000UL:0UL;
+  unsigned long highQuiet=health.quiet?(unsigned long)(millis()-health.quiet_ms)/60000UL:0UL;
+  int briefLen=snprintf(healthBrief,sizeof(healthBrief)," {H:%s A:%s n:%u aq:%lu ar:%u ad:%d ae:%u hs:%u hn:%u hq:%lu hg:%u}",
+    healthStateName(health.state), healthAdvisoryName(health), (unsigned)health.count,
+    advisoryMinutes, (unsigned)health.advisory_range30, (int)health.advisory_trend30,
+    (unsigned)health.advisory_env, health.candidate?(unsigned)health.step_size:0U,
+    (unsigned)(health.noise+0.5f), highQuiet,
+    (unsigned)healthAutoResetAllowed());
+  // Blynk 0.6.1 reserves 6 bytes for "vw", the V3 pin and terminators.
+  if(briefLen>0 && (size_t)briefLen<sizeof(healthBrief) && finalMsg.length()+(size_t)briefLen<=BLYNK_MAX_SENDBYTES-6U) {
+    finalMsg += healthBrief;
+  } else {
+    // Preserve the two states if an unusually long operational message leaves
+    // insufficient room for the detailed summary. Full details stay on serial.
+    snprintf(healthBrief,sizeof(healthBrief)," {H:%s A:%s}",healthStateName(health.state),healthAdvisoryName(health));
+    if(finalMsg.length()+strlen(healthBrief)<=BLYNK_MAX_SENDBYTES-6U) finalMsg += healthBrief;
+  }
 
   Blynk.virtualWrite(21, abcEnabled ? 1 : 0);
 

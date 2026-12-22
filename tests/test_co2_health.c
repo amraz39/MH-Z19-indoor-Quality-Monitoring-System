@@ -63,6 +63,45 @@ int main(void) {
  check("historical July jump and oscillation become suspect without premature reset",s.state==CH_SUSPECT&&!ready);
  for(int i=0;i<140;i++){tm+=60000U;int c=1830+(i%7-3)*3;ch_observe(&s,tm,c,c,22,55,1);ready|=s.ready;}
  check("synthetically extended July-like plateau eventually requests recovery",ready);
+ /* The lower tier is advisory only. These simulations do not establish
+  * real-world false-positive or fault-detection rates. */
+ for(int n=0;n<3;n++){
+  int bases[3]={450,600,750}; ch_init(&s); int warning=0;
+  for(int i=1;i<=480;i++){int c=bases[n]+(i%5-2);ch_observe(&s,(uint32_t)i*60000,c,c,22,55,1);warning|=s.advisory_suspect;}
+  char label[100];sprintf(label,"lower tier never flags flat %d ppm",bases[n]);check(label,!warning);
+ }
+ ch_init(&s);int warning=0;ready=0;int firstWarning=0;
+ for(int i=1;i<=180;i++){int c=1050+(i%7-3)*2;ch_observe(&s,(uint32_t)i*60000,c,c,22,55,1);if(s.advisory_suspect&&!firstWarning)firstWarning=i;warning|=s.advisory_suspect;ready|=s.ready;}
+ check("mildly oscillating 1050 plateau raises only a delayed advisory",warning&&!ready&&firstWarning>=60);
+ ch_init(&s);warning=0;ready=0;
+ for(int i=1;i<=400;i++){int c=800+i*2;ch_observe(&s,(uint32_t)i*60000,c,c,22,55,1);warning|=s.advisory_suspect;ready|=s.ready;}
+ check("ongoing normal rise does not cause a lower-tier warning or reset",!warning&&!ready);
+ ch_init(&s);warning=0;
+ for(int i=1;i<=55;i++){ch_observe(&s,(uint32_t)i*60000,1050,1050,22,55,1);warning|=s.advisory_suspect;}
+ check("short plateau does not immediately trigger advisory",!warning);
+ for(int i=56;i<=100;i++)ch_observe(&s,(uint32_t)i*60000,1050,1050,22,55,1);
+ check("advisory starts after the sustained plateau",s.advisory_suspect);
+ for(int i=101;i<=140;i++){int c=1050-(i-100)*4;ch_observe(&s,(uint32_t)i*60000,c,c,22,55,1);}
+ check("a sustained drop clears lower-tier advisory",!s.advisory_suspect&&!s.advisory_tracking);
+ ch_init(&s);
+ for(int i=1;i<=100;i++)ch_observe(&s,(uint32_t)i*60000,1050,1050,22,55,1);
+ ch_observe(&s,101U*60000U,-1,-1,22,55,1);
+ check("invalid UART or PWM immediately clears lower-tier advisory",!s.advisory_suspect&&!s.advisory_tracking);
+ ch_init(&s);
+ for(int i=1;i<=100;i++)ch_observe(&s,(uint32_t)i*60000,1050,1050,22,55,1);
+ ch_observe(&s,101U*60000U,1050,1500,22,55,1);
+ check("UART/PWM disagreement clears lower-tier advisory",!s.advisory_suspect&&!s.advisory_tracking);
+ ch_init(&s);int warmHint=0,coldHint=0;
+ for(int i=1;i<=100;i++){float t=i<75?22:24;ch_observe(&s,(uint32_t)i*60000,1050,1050,t,55,1);warmHint|=s.advisory_env;}
+ ch_init(&s);
+ for(int i=1;i<=100;i++){float t=i<75?22:20;ch_observe(&s,(uint32_t)i*60000,1050,1050,t,55,1);coldHint|=s.advisory_env;}
+ check("warming and cooling both provide optional advisory context",warmHint&&coldHint);
+ ch_init(&s);warning=0;ready=0;
+ for(int i=1;i<=180;i++){ch_observe(&s,(uint32_t)i*60000,1050,1050,0,0,0);warning|=s.advisory_suspect;ready|=s.ready;}
+ check("missing environmental sensors do not stop advisory or cause a reset",warning&&!ready);
+ ch_init(&s);warning=0;
+ for(int i=1;i<=180;i++){ch_observe(&s,(uint32_t)i*60000,1500,1500,22,55,1);warning|=s.advisory_suspect;}
+ check("lower-tier advisory does not overlap high-tier range",!warning);
  ch_init(&s);
  ch_observe(&s,0xffff0000U,600,600,22,55,1);
  ch_observe(&s,(uint32_t)(0xffff0000U+60000U),600,600,22,55,1);
