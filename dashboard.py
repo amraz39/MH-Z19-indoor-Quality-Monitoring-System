@@ -140,6 +140,7 @@
 """
 
 import os
+import sys
 import re
 import queue
 import threading
@@ -163,15 +164,20 @@ import numpy as np
 # READ IP ADDRESS OF BLYNK SERVER FROM secrets.h
 # ============================================================
 
+# Resolve configuration next to the executable (or script), independent of
+# the shortcut's working directory. Never bundle the user's credentials.
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+SECRETS_PATH = os.path.join(APP_DIR, "secrets.h")
+
 def load_IP_server():
     """
     Extract BLYNK_SERVER from secrets.h
     """
 
-    if not os.path.exists("secrets.h"):
-        raise FileNotFoundError("secrets.h not found")
+    if not os.path.exists(SECRETS_PATH):
+        raise FileNotFoundError("secrets.h not found beside the dashboard: " + SECRETS_PATH)
 
-    with open("secrets.h", "r", encoding="utf-8") as f:
+    with open(SECRETS_PATH, "r", encoding="utf-8") as f:
         content = f.read()
 
     match = re.search(r'BLYNK_SERVER\s+"([^"]+)"', content)
@@ -192,10 +198,10 @@ def load_port_server():
     Extract BLYNK_PORT from secrets.h
     """
 
-    if not os.path.exists("secrets.h"):
-        raise FileNotFoundError("secrets.h not found")
+    if not os.path.exists(SECRETS_PATH):
+        raise FileNotFoundError("secrets.h not found beside the dashboard: " + SECRETS_PATH)
 
-    with open("secrets.h", "r", encoding="utf-8") as f:
+    with open(SECRETS_PATH, "r", encoding="utf-8") as f:
         content = f.read()
 
     match = re.search(r'BLYNK_PORT\s+"([^"]+)"', content)
@@ -216,10 +222,10 @@ def load_update_interval():
     Extract UPDATE_INTERVAL_MS from secrets.h
     """
 
-    if not os.path.exists("secrets.h"):
-        raise FileNotFoundError("secrets.h not found")
+    if not os.path.exists(SECRETS_PATH):
+        raise FileNotFoundError("secrets.h not found beside the dashboard: " + SECRETS_PATH)
 
-    with open("secrets.h", "r", encoding="utf-8") as f:
+    with open(SECRETS_PATH, "r", encoding="utf-8") as f:
         content = f.read()
 
     match = re.search(r'UPDATE_INTERVAL_MS\s+"([^"]+)"', content)
@@ -349,10 +355,10 @@ def load_auth_token():
     Extract BLYNK_AUTH from secrets.h
     """
 
-    if not os.path.exists("secrets.h"):
-        raise FileNotFoundError("secrets.h not found")
+    if not os.path.exists(SECRETS_PATH):
+        raise FileNotFoundError("secrets.h not found beside the dashboard: " + SECRETS_PATH)
 
-    with open("secrets.h", "r", encoding="utf-8") as f:
+    with open(SECRETS_PATH, "r", encoding="utf-8") as f:
         content = f.read()
 
     match = re.search(r'BLYNK_AUTH\s+"([^"]+)"', content)
