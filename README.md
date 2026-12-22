@@ -2,17 +2,23 @@
 
 The device evaluates raw MH-Z19 UART and PWM once per minute using the fixed-size `co2_health.h` module. No additional Arduino library, dashboard change, V24 input or manual ventilation indication is required. PWM and UART are two outputs from the same sensor; their agreement verifies communication paths, not the true CO2 level. The existing display and Blynk virtual pins remain in use.
 
+Firmware 6.16.0 adds a **lower-concentration advisory**, separate from automatic recovery. When the latest five valid one-minute UART samples average 1,000 to below 1,500 ppm, it observes the past 30 minutes. If the range and trend remain small for another 30 minutes, it reports `A:SUSPECT`. It can notice small oscillations and does not require an initial jump. This is a conservative observation threshold, not a diagnosis: a genuine, stable indoor concentration can produce the same advisory. The advisory never resets the sensor, changes readings or advances the existing high-tier reset. A reading below 970 ppm clears tracking; invalid/missing or strongly disagreeing UART/PWM data clears it immediately. Monitoring begins at 1,000 ppm, so stable 450, 600 and 750 ppm readings do not trigger it. A clear continuing rise or fall interrupts the quiet period. Temperature and absolute humidity changes in either direction are optional context only; neither proves a window is open or closed.
+
 A high CO2 value alone never triggers a reset. Automatic offset suspicion and recovery require the most recent five one-minute UART samples to average at least 1,500 ppm; values below this floor cannot initiate or trigger this recovery. The detector first learns the short-term variation, then watches for an upward step of at least 250 ppm over approximately 15 minutes. A candidate must remain at least 200 ppm above its pre-step baseline, and its recent 30-minute range and trend must remain small. Normally it requires 120 minutes since the step and 90 minutes of sustained low movement. A significant change in temperature or calculated absolute humidity in either direction provides optional supporting context and reduces those minimums to 90 and 60 minutes respectively. These thresholds are initial settings in `co2_health.h`, not verified fault probabilities. A substantial fall, ongoing rise, invalid/missing or strongly disagreeing UART/PWM data inhibits recovery; a data gap clears the candidate. The floor applies to automatic CO2-sensor soft resets only; manual sensor reset, the existing ESP8266 watchdog and the nightly restart are separate.
 
 After sufficient evidence the ESP8266 sends one MH-Z19 soft-reset command. Automatic recovery requires a valid NTP time and writable RTC memory. The firmware stores the last soft-reset time in RTC user words 112-115 and enforces 12 hours between automatic attempts, including across software restarts. A full power loss can erase RTC memory. Manual V22 reset remains available and also starts the cooldown when time is available. The retained nightly ESP restart is guarded in RTC memory and skipped while a candidate is active, avoiding a restart loop or interruption of an active investigation. It clears the in-memory learned history when it runs.
 
 After a sensor reset, CO2 publishing pauses for a provisional 3-minute warm-up; the existing dashboard can show a cached value during that interval. A five-minute post-reset UART average is logged against the pre-reset value when enough readings are available. A drop after reset is not proof of which value was correct. Raw UART/PWM comparison cannot replace an independent reference sensor.
 
-Historical reference: in the July 2, 2026 engineering log archived at Git commit `51705ae`, UART was about 871 ppm at 21:54:58 and 1,795 ppm at 21:55:58. It then oscillated roughly between 1,770 and 1,860 ppm through 22:30. The saved CSV resumes the next morning after a long gap, so it does not establish when or why the value fell. The regression test includes recorded one-minute UART samples followed by a clearly identified synthetic continuation; it is not proof that the original high reading was faulty.
+Historical reference: in a recorded July 2, 2026 event, UART was about 871 ppm at 21:54:58 and 1,795 ppm at 21:55:58. It then oscillated roughly between 1,770 and 1,860 ppm through 22:30. The saved CSV resumes the next morning after a long gap, so it does not establish when or why the value fell. The regression test includes recorded one-minute UART samples followed by a clearly identified synthetic continuation; it is not proof that the original high reading was faulty.
 
 Offline simulations are in `tests/test_co2_health.c` and execute the same detector header used by the sketch. With a C99 compiler they can be built with `cc -std=c99 tests/test_co2_health.c -lm -o test_co2_health` and run as `./test_co2_health`. They cover rises, plateaus, a step followed by low variation, recovery, missing data, channel disagreement, both temperature directions, timer wrap and the cooldown function. The historical replay used smoothed data as a substitute for raw UART/PWM, so it is only an approximation.
 
 Serial output beginning `[HEALTH]` shows state, baseline, step, estimated noise, 30-minute range, automatic reset floor, supporting environmental change, detector execution time in microseconds and free heap. `OFFSET_SUSPECT` in the existing message means an offset-like sequence is being observed. `FLATLINE_SUSPECT` is advisory; it does not reject readings or by itself cause a watchdog restart. Wi-Fi/Blynk reconnection retries no longer block sensor processing for seconds on every cycle.
+
+The existing V3 message now includes a compact example such as `{H:NORMAL A:WATCH n:120 aq:12 ar:18 ad:-3 ae:0 hs:0 hn:2 hq:0 hg:1}`. `H` is the high-tier state (`LEARN`, `NORMAL`, `SUSPECT`, `CONFIRMED`); `A` is the advisory (`LEARN`, `IDLE`, `WATCH`, `SUSPECT`); and `n` is the number of retained one-minute samples. Advisory fields `aq`, `ar`, `ad`, `ae` are quiet minutes, 30-minute range, 30-minute mean change, and optional environmental context. High-tier fields `hs`, `hn`, `hq`, `hg` are candidate step size, estimated noise, quiet minutes, and whether clock/RTC/cooldown allow a reset. Ranges, changes, step and noise are in ppm; durations are in minutes; environmental flags and the guard are 0 or 1. To respect Blynk 0.6.1's 128-byte send buffer, an unusually long status uses a shorter `{H:... A:...}` summary; detailed output remains available on serial. The serial `[HEALTH]` record contains the detailed values as well. The Windows dashboard already records V3 in `co2_log.csv` and `engineering_log.txt` while it runs; those logs normally retain seven days. The local Blynk server's separate history retention depends on its configuration. V3 and its logs contain diagnostic and sensor data, so keep private logs out of public Git history.
+
+An approximate replay of the December 21 event using the dashboard's *smoothed* CSV CO2 value as a stand-in for both raw channels entered the advisory during the earlier plateau and cleared it during the subsequent fall. The actual raw UART/PWM readings were not available in that CSV, so this is not proof of the detector's real-device behavior or that the sensor was faulty. Legitimate high plateaus can also generate advisories.
 
 This approach has an unavoidable ambiguity: a real abrupt CO2 rise followed by a sufficiently stable high plateau can look identical to an offset and can eventually lead to a reset. A slowly drifting fault without a qualifying step can be missed. Thresholds should be revisited against real device logs. Review the simulation results and device serial output before relying on autonomous recovery. Older sections below document historical versions and may describe superseded behavior.
 
@@ -25,6 +31,7 @@ A complete engineering-grade CO2 monitoring system based on:
 * DHT22 temperature/humidity sensor
 * Local Blynk server
 * Windows Python dashboard
+* Native Android dashboard
 
 The system provides:
 
@@ -35,7 +42,7 @@ The system provides:
 * Engineering diagnostics
 * Recovery logic for unstable measurements
 * Automatic reconnect handling
-* Dark-theme desktop dashboard
+* Dark-theme Windows and Android dashboards
 * WiFi RSSI monitoring (WiFi signal strength and quality)
 
 ---
@@ -52,7 +59,7 @@ ESP8266 / NodeMCU
 Local Blynk Server (Raspberry Pi 5)
        │
        ▼
-Windows Python Dashboard
+Windows Python Dashboard  /  Android Dashboard
 ```
 
 <p align="left">
@@ -231,6 +238,40 @@ char server[] = "192.168.xxx.xxx";
 
 ---
 
+# Android Dashboard
+
+The native Android dashboard connects to the same local Blynk server as the Windows dashboard. The current development APK targets Android 17 and supports Android 8 (API 26) and newer. It is a test build, not a Google Play release; compatibility and layout should be checked on the actual phone or tablet.
+
+<p align="center">
+  <img src="Android_app_screenshot.jpg" alt="Android dashboard showing temperature, humidity, CO2 and history graph" width="320"/>
+</p>
+
+## Features
+
+* Live temperature, humidity, CO2, sensor message and connection status, with a layout that adapts to phone orientation and larger screens.
+* A CO2 graph that loads available server history on startup and adds live readings while the app is open. Cyan denotes server history and green denotes live readings; after a history refresh, readings supplied by the server appear as server history.
+* Temperature overlaid as a light dotted line with a separate °C scale. Server history is shown when available; otherwise the graph begins with live readings collected while the app is open. Live-only temperature history is not retained after the app is fully closed.
+* UART comparison beside the CO2 reading. An orange warning and the absolute difference in ppm appear when the PWM and UART readings differ by 50 ppm or more.
+* Server, ESP8266 and Wi-Fi status, plus sensor reset, zero-calibration and ABC controls. The Android ABC preference is stored separately from Windows and is not automatically synchronized or enforced by the Android app.
+
+History is available only if the local Blynk server has recorded it. In this setup, CO2 V12 is assigned to the Blynk SuperChart; temperature V10 and humidity V11 are live display values, so older temperature data may not be available from the server. **Refresh server history** downloads the available history again.
+
+## Install or update
+
+1. Copy the [current Android test APK](APK/MH-Z19-Dashboard-test-0.2.2.apk) to the phone or tablet and open it to install. Android may ask for permission to install apps from the chosen source or show a warning for a development-signed APK.
+2. To update an existing installation, install the new APK over it without uninstalling. Updates require the same application ID and signing key. Existing imported settings should remain. A fresh install also works, but requires configuration import again.
+3. Connect the phone to the same local network as the Blynk server. On Android 17, allow the app's local-network permission when prompted. If it was denied, use **Network permission** or the app's system settings.
+
+## Import `secrets.h`
+
+1. Prepare a separate `secrets.h` using the example in the [secrets.h section](#secretsh). Set `BLYNK_AUTH`, `BLYNK_SERVER`, `BLYNK_PORT` and `UPDATE_INTERVAL_MS` for the local server. The app does not import the ESP8266 Wi-Fi credentials.
+2. Transfer the file to the phone securely. Open the dashboard, tap **Import secrets.h**, and choose the file in Android's file picker.
+3. The app stores the imported settings in its private storage and remembers them after it closes. Uninstalling the app or clearing its storage removes them; import the file again after a fresh installation. Re-import it after changing the Blynk token or server settings.
+
+> Keep `secrets.h` and authentication tokens out of Git and other public locations. The local Blynk connection uses HTTP, so use a trusted network; for access away from home, use a VPN rather than exposing the Blynk HTTP port directly to the internet.
+
+---
+
 # Windows Dashboard
 
 File:
@@ -352,6 +393,8 @@ project_folder/
 │
 ├── dashboard.py
 ├── dashboard.exe
+├── APK/
+├── Android_app_screenshot.jpg
 ├── abc_preference.txt
 ├── sensorValue6.ino
 ├── secrets.h
@@ -822,7 +865,7 @@ v2.8
 SensorValue6.ino (firmware for Arduino IDE):
 
 ```text
-6.15.0
+6.16.0
 ```
 
 The firmware prints its version at boot and in each serial diagnostic block. The version confirms the flashed firmware; changing this file does not update the board until it is uploaded.
