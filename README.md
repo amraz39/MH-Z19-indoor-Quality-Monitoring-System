@@ -1,12 +1,22 @@
 ## Autonomous CO2 health monitor (current firmware)
 
-The device evaluates raw MH-Z19 UART and PWM once per minute using the fixed-size `co2_health.h` module. No additional Arduino library, dashboard change, V24 input or manual ventilation indication is required. PWM and UART are two outputs from the same sensor; their agreement verifies communication paths, not the true CO2 level. The existing display and Blynk virtual pins remain in use.
+The device evaluates raw MH-Z19 UART and PWM once per minute using the fixed-size `co2_health.h` module. No additional Arduino library or manual ventilation indication is required. Firmware 6.17.0 publishes restart diagnostics on V24 for the updated Windows dashboard; the detector itself does not depend on V24. PWM and UART are two outputs from the same sensor; their agreement verifies communication paths, not the true CO2 level. The existing display and Blynk virtual pins remain in use.
 
 Firmware 6.16.0 adds a **lower-concentration advisory**, separate from automatic recovery. When the latest five valid one-minute UART samples average 1,000 to below 1,500 ppm, it observes the past 30 minutes. If the range and trend remain small for another 30 minutes, it reports `A:SUSPECT`. It can notice small oscillations and does not require an initial jump. This is a conservative observation threshold, not a diagnosis: a genuine, stable indoor concentration can produce the same advisory. The advisory never resets the sensor, changes readings or advances the existing high-tier reset. A reading below 970 ppm clears tracking; invalid/missing or strongly disagreeing UART/PWM data clears it immediately. Monitoring begins at 1,000 ppm, so stable 450, 600 and 750 ppm readings do not trigger it. A clear continuing rise or fall interrupts the quiet period. Temperature and absolute humidity changes in either direction are optional context only; neither proves a window is open or closed.
 
 A high CO2 value alone never triggers a reset. Automatic offset suspicion and recovery require the most recent five one-minute UART samples to average at least 1,500 ppm; values below this floor cannot initiate or trigger this recovery. The detector first learns the short-term variation, then watches for an upward step of at least 250 ppm over approximately 15 minutes. A candidate must remain at least 200 ppm above its pre-step baseline, and its recent 30-minute range and trend must remain small. Normally it requires 120 minutes since the step and 90 minutes of sustained low movement. A significant change in temperature or calculated absolute humidity in either direction provides optional supporting context and reduces those minimums to 90 and 60 minutes respectively. These thresholds are initial settings in `co2_health.h`, not verified fault probabilities. A substantial fall, ongoing rise, invalid/missing or strongly disagreeing UART/PWM data inhibits recovery; a data gap clears the candidate. The floor applies to automatic CO2-sensor soft resets only; manual sensor reset, the existing ESP8266 watchdog and the nightly restart are separate.
 
-After sufficient evidence the ESP8266 sends one MH-Z19 soft-reset command. Automatic recovery requires a valid NTP time and writable RTC memory. The firmware stores the last soft-reset time in RTC user words 112-115 and enforces 12 hours between automatic attempts, including across software restarts. A full power loss can erase RTC memory. Manual V22 reset remains available and also starts the cooldown when time is available. The retained nightly ESP restart is guarded in RTC memory and skipped while a candidate is active, avoiding a restart loop or interruption of an active investigation. It clears the in-memory learned history when it runs.
+After sufficient evidence the ESP8266 sends one MH-Z19 soft-reset command. Automatic recovery requires a valid NTP time and writable RTC memory. The firmware stores the last soft-reset time in RTC user words 112-115 and enforces 12 hours between automatic attempts, including across software restarts. A full power loss can erase RTC memory. Manual V22 reset remains available and also starts the cooldown when time is available. The routine 02:01 ESP8266 reboot was removed in firmware 6.17.0. A network disconnect alone does not request a reboot. If no reading is accepted for five minutes, including after the startup grace period, a guarded ESP8266 recovery restart can be requested once; further such restarts stay blocked until 30 minutes of continuously accepted readings and successful RTC guard storage. A failed RTC guard or event-journal write inhibits the requested restart. A physical power cycle, external reset, chip crash or hardware watchdog can still restart the device independently.
+
+### Learning across an ESP8266 restart
+
+The most recent 180 valid raw UART CO2 samples and learned noise are checkpointed in ESP8266 RTC user memory once per valid one-minute sample; this uses RTC RAM, not flash writes. After a software, exception or watchdog restart, the firmware can restore the history if the checksum is valid, the clock is synchronized, the checkpoint is no more than 120 seconds old, no later CO2 sensor reset invalidated it, and fresh UART/PWM readings agree and remain plausible. It waits briefly for NTP while normal sensor/network processing continues. If these conditions cannot be verified it safely learns again instead of treating stale data as fresh. RTC memory may be lost after power removal, and external resets or flashing deliberately start fresh. Temperature/humidity history is not restored and must accumulate again. An active high-tier candidate can continue, but its confirmation and quiet timers restart; reboot time is never counted as confirmation evidence.
+
+### Restart diagnostics and graph markers
+
+The ESP8266 records up to its latest three startup/restart and CO2 sensor-reset-command events in RTC user memory and publishes them on V24 using `RJ1`. The journal includes an event ID, ESP reset-reason code or sensor-command type, and device UTC time when known. A requested watchdog restart and its confirmation update the same ID, producing **one** graph line. An inhibited request is logged but not drawn as a restart. The boot reason is also printed in the serial monitor; codes can identify a power-on, hardware or software watchdog, processor exception, software restart, or external reset, but do not always identify the underlying physical cause. V23 now publishes elapsed uptime seconds derived from `millis()`, rather than the number of timer callbacks; it wraps after about 49.7 days.
+
+The updated Windows dashboard reads V24 when the ESP8266 has a fresh heartbeat, keeps a local `restart_events.csv` for seven days, writes event and connection-change summaries to `engineering_log.txt`, and displays vertical lines for timestamped events on the CO2 graph. Hover near a line for its time, reason, and nearest recorded CO2 value when a sample is within 30 seconds. For older CSV records, a nearby transition to the firmware initialization message can be marked as a previously observed boot, with the time explicitly labeled as first observation and its cause unknown. A journal event near that observation suppresses the inferred marker so one boot is not drawn twice. Sensor-reset lines represent commands sent, not proof the sensor accepted them. Boot times are derived from the device's NTP clock and uptime, so they are approximate. Events without a trustworthy time are logged as unknown and are not given a fabricated graph position; they are updated if a time later becomes available. The journal holds only three events and RTC data can be lost when power is removed, so multiple restarts during a long disconnection or power loss cannot always be reconstructed. It cannot retroactively identify the cause of the earlier unrecorded restart. `restart_events.csv` is ignored by Git because it contains local activity timestamps.
 
 After a sensor reset, CO2 publishing pauses for a provisional 3-minute warm-up; the existing dashboard can show a cached value during that interval. A five-minute post-reset UART average is logged against the pre-reset value when enough readings are available. A drop after reset is not proof of which value was correct. Raw UART/PWM comparison cannot replace an independent reference sensor.
 
@@ -393,10 +403,15 @@ project_folder/
 │
 ├── dashboard.py
 ├── dashboard.exe
+├── restart_events.py
 ├── APK/
 ├── Android_app_screenshot.jpg
 ├── abc_preference.txt
 ├── sensorValue6.ino
+├── co2_health.h
+├── co2_checkpoint.h
+├── restart_journal.h
+├── watchdog_policy.h
 ├── secrets.h
 ├── co2_log.csv
 ├── requirements.txt
@@ -865,7 +880,7 @@ v2.8
 SensorValue6.ino (firmware for Arduino IDE):
 
 ```text
-6.16.0
+6.17.0
 ```
 
 The firmware prints its version at boot and in each serial diagnostic block. The version confirms the flashed firmware; changing this file does not update the board until it is uploaded.
