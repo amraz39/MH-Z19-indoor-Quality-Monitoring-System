@@ -5,10 +5,13 @@
  * Blynk platform/library: MIT licensed by its authors.
  */
 
-#define FIRMWARE_VERSION "6.16.0"
+#define FIRMWARE_VERSION "6.17.0"
 #define BLYNK_PRINT Serial
 
 #include "co2_health.h"
+#include "co2_checkpoint.h"
+#include "restart_journal.h"
+#include "watchdog_policy.h"
 #include <ESP8266WiFi.h>
 #include <BlynkSimpleEsp8266.h>
 #include <SimpleTimer.h>
@@ -75,7 +78,8 @@ char server[] = BLYNK_SERVER;
 DHT dht(DHTPIN, DHTTYPE);
 
 WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org", 3600);
+static const long NTP_LOCAL_OFFSET_SECONDS = 3600;
+NTPClient timeClient(ntpUDP, "pool.ntp.org", NTP_LOCAL_OFFSET_SECONDS);
 
 SimpleTimer timer;
 
@@ -727,23 +731,34 @@ static unsigned long lastSoftResetMs = 0;
 
 // RTC user words 112..115 are reserved for this sketch's restart guards.
 // Survives software resets; power removal may erase RTC data.
-struct HealthRtc { uint32_t magic, lastSoftEpoch, dailyDay, check; };
+struct HealthRtc { uint32_t magic, lastSoftEpoch, watchdogMarker, check; };
 static HealthRtc healthRtc;
 static bool healthRtcAvailable = false;
+static CHCheckpoint healthCheckpoint;
+static bool healthCheckpointPending=false;
+static char healthResumeState='N'; /* N=new/unknown, P=pending, R=restored, F=fresh */
+static RestartJournal restartJournal;
+static uint32_t bootEventId=0;
+static uint8_t bootResetReason=255;
+static bool watchdogRestartBlocked=false;
+static WatchdogRecovery watchdogRecovery;
+static const uint32_t WATCHDOG_MARKER_BIT=0x80000000UL;
+static uint16_t blynkDisconnectCount=0;
+static bool blynkPreviouslyConnected=false, blynkWasConnected=false;
 static const uint32_t HEALTH_RTC_MAGIC = 0x484C5431UL;
-static uint32_t healthRtcCheck(uint32_t magic, uint32_t lastSoft, uint32_t dailyDay) { return magic ^ lastSoft ^ dailyDay ^ 0x6C19A5E3UL; }
+static uint32_t healthRtcCheck(uint32_t magic, uint32_t lastSoft, uint32_t watchdogMarker) { return magic ^ lastSoft ^ watchdogMarker ^ 0x6C19A5E3UL; }
 static bool healthSaveRtc() {
-  healthRtc.check=healthRtcCheck(healthRtc.magic,healthRtc.lastSoftEpoch,healthRtc.dailyDay);
+  healthRtc.check=healthRtcCheck(healthRtc.magic,healthRtc.lastSoftEpoch,healthRtc.watchdogMarker);
   healthRtcAvailable=ESP.rtcUserMemoryWrite(112, (uint32_t*)&healthRtc, sizeof(healthRtc));
   return healthRtcAvailable;
 }
 static void healthLoadRtc() {
   HealthRtc r;
   bool ok=ESP.rtcUserMemoryRead(112,(uint32_t*)&r,sizeof(r));
-  if(ok && r.magic==HEALTH_RTC_MAGIC && r.check==healthRtcCheck(r.magic,r.lastSoftEpoch,r.dailyDay)) {
+  if(ok && r.magic==HEALTH_RTC_MAGIC && r.check==healthRtcCheck(r.magic,r.lastSoftEpoch,r.watchdogMarker)) {
     healthRtc=r; healthRtcAvailable=true;
   } else {
-    healthRtc.magic=HEALTH_RTC_MAGIC; healthRtc.lastSoftEpoch=0; healthRtc.dailyDay=0;
+    healthRtc.magic=HEALTH_RTC_MAGIC; healthRtc.lastSoftEpoch=0; healthRtc.watchdogMarker=0;
     healthRtcAvailable=healthSaveRtc();
   }
 }
@@ -763,14 +778,104 @@ static void healthRememberSoftReset() {
   }
 }
 
-void sendSoftResetUART()
+static uint32_t healthUtcEpoch() {
+  if(!healthClockValid()) return 0;
+  uint32_t local=(uint32_t)timeClient.getEpochTime();
+  return local>(uint32_t)NTP_LOCAL_OFFSET_SECONDS?local-(uint32_t)NTP_LOCAL_OFFSET_SECONDS:0;
+}
+static bool restartJournalSave() {
+  restartJournal.checksum=rj_checksum(&restartJournal);
+  return ESP.rtcUserMemoryWrite(116,(uint32_t*)&restartJournal,sizeof(restartJournal));
+}
+static uint32_t restartEventId() {
+  uint32_t id=ESP.random() ^ ESP.getCycleCount() ^ (restartJournal.sequence*0x9E3779B9UL);
+  bool duplicate;
+  do {duplicate=(id==0);for(unsigned i=0;i<RJ_COUNT;++i)if(restartJournal.events[i].id==id)duplicate=true;if(duplicate)++id;} while(duplicate);
+  return id;
+}
+static uint32_t restartRecord(uint32_t code) {
+  uint32_t id=restartEventId();
+  rj_append(&restartJournal,id,healthUtcEpoch(),code);
+  if(!restartJournalSave()) Serial.println("[RESTART] journal write failed; event remains in RAM only");
+  Serial.print("[RESTART] event code=");Serial.print(code);Serial.print(" id=");Serial.println(id,HEX);
+  return id;
+}
+static void restartJournalBegin() {
+  if(!ESP.rtcUserMemoryRead(116,(uint32_t*)&restartJournal,sizeof(restartJournal)) || !rj_valid(&restartJournal)) rj_init(&restartJournal);
+  watchdogRestartBlocked=healthRtcAvailable && (healthRtc.watchdogMarker & WATCHDOG_MARKER_BIT);
+  uint32_t pending=watchdogRestartBlocked?healthRtc.watchdogMarker:0;
+  bool confirmed=false;
+  if(pending) {
+    for(unsigned i=0;i<RJ_COUNT;++i) if(restartJournal.events[i].id==pending && restartJournal.events[i].code==RJ_WATCHDOG_REQUEST) {
+      uint32_t when=restartJournal.events[i].epoch;
+      uint32_t confirmation=bootResetReason==4?RJ_WATCHDOG_CONFIRMED:
+        (bootResetReason<=6?RJ_RECOVERY_BOOT_BASE+bootResetReason:RJ_RECOVERY_BOOT_UNKNOWN);
+      confirmed=rj_update(&restartJournal,pending,when,confirmation);
+      if(confirmed){bootEventId=pending;restartJournalSave();}
+      break;
+    }
+  }
+  if(!confirmed) bootEventId=restartRecord((uint32_t)bootResetReason);
+}
+static void restartJournalTimeBoot() {
+  uint32_t utc=healthUtcEpoch();if(!utc)return;
+  for(unsigned i=0;i<RJ_COUNT;++i) if(restartJournal.events[i].id==bootEventId && restartJournal.events[i].epoch==0) {
+    uint32_t uptime=(uint32_t)(millis()/1000UL);if(utc<=uptime)return;
+    restartJournal.events[i].epoch=utc-uptime;
+    restartJournalSave();return;
+  }
+}
+static void restartJournalPublish() {
+  if(!Blynk.connected()) return;
+  char payload[120];
+  int used=snprintf(payload,sizeof(payload),"RJ1,%08lx,%u,%c",(unsigned long)bootEventId,(unsigned)blynkDisconnectCount,healthResumeState);
+  if(used<0 || (size_t)used>=sizeof(payload))return;
+  for(unsigned i=0;i<RJ_COUNT;++i) {
+    const RestartEvent &e=restartJournal.events[i];if(!e.id)continue;
+    int n=snprintf(payload+used,sizeof(payload)-(size_t)used,"|%08lx,%lu,%lu",(unsigned long)e.id,(unsigned long)e.code,(unsigned long)e.epoch);
+    if(n<0 || (size_t)n>=sizeof(payload)-(size_t)used) return;
+    used+=n;
+  }
+  Blynk.virtualWrite(24,payload);
+}
+static void healthCheckpointInvalidate() {
+  uint32_t zero=0;healthCheckpointPending=false;healthResumeState='F';
+  if(!ESP.rtcUserMemoryWrite(32,&zero,sizeof(zero))) Serial.println("[HEALTH] checkpoint invalidation failed");
+}
+static void healthCheckpointBegin() {
+  healthCheckpointPending=(bootResetReason>=1 && bootResetReason<=4) &&
+    ESP.rtcUserMemoryRead(32,(uint32_t*)&healthCheckpoint,sizeof(healthCheckpoint)) &&
+    healthCheckpoint.magic==CH_CHECKPOINT_MAGIC && healthCheckpoint.count>0 &&
+    healthCheckpoint.count<=CH_HISTORY && healthCheckpoint.checksum==ch_checkpoint_checksum(&healthCheckpoint);
+  healthResumeState=healthCheckpointPending?'P':'F';
+}
+static void healthCheckpointTryRestore(unsigned long now,int uart,int pwm) {
+  if(!healthCheckpointPending || uart<250 || uart>5500 || pwm<0 || pwm>5500)return;
+  // Give NTP one retry while keeping the main sensor and networking loop live.
+  // Without a trustworthy clock, never treat old samples as current.
+  if(!healthClockValid() && now<75000UL)return;
+  healthCheckpointPending=false;
+  bool restored=healthRtcAvailable && healthClockValid() && ch_checkpoint_restore(&health,&healthCheckpoint,
+    (uint32_t)timeClient.getEpochTime(),(uint32_t)now,uart,pwm,healthRtc.lastSoftEpoch);
+  healthResumeState=restored?'R':'F';
+  Serial.print("[HEALTH] checkpoint ");Serial.print(restored?"restored; samples=":"not restored; fresh learning; samples=");Serial.println(health.count);
+}
+static void healthCheckpointSave() {
+  if(!healthClockValid() || !healthRtcAvailable || !health.count)return;
+  ch_checkpoint_pack(&healthCheckpoint,&health,(uint32_t)timeClient.getEpochTime());
+  if(!ESP.rtcUserMemoryWrite(32,(uint32_t*)&healthCheckpoint,sizeof(healthCheckpoint))) Serial.println("[HEALTH] checkpoint write failed");
+}
+
+void sendSoftResetUART(uint32_t eventCode)
 {
   // Snapshot before manual reset; compare only after warm-up and fresh samples.
   resetBefore = lastUartPPM >= 0 ? (float)lastUartPPM : (firstStepDone ? smoothPPM : -1);
   resetComparison = resetBefore >= 0;
   resetComparisonStarted = false; resetCompareStart = 0; resetCompareSum = 0; resetCompareCount = 0;
+  healthCheckpointInvalidate();
   ch_init(&health);
   healthRememberSoftReset();
+  watchdog_recovery_clear(&watchdogRecovery);
   byte cmd[9] = {
     0xFF, 0x01, 0x8D,
     0x00, 0x00, 0x00, 0x00, 0x00,
@@ -782,6 +887,7 @@ void sendSoftResetUART()
     uartSerial.read();
 
   uartSerial.write(cmd, 9);
+  restartRecord(eventCode);
 
   offsetResetCount++;
   offsetResetTime      = millis();
@@ -864,10 +970,15 @@ void checkOffsetFault(long pwmRaw, long uartPPM, float temperature, float relati
     }
   }
   bool envValid=!isnan(temperature)&&!isnan(relativeHumidity);
+  healthCheckpointTryRestore(now,(int)uartPPM,(int)pwmRaw);
+  if(healthCheckpointPending) return;
   unsigned long started=micros();
   bool sampled=ch_observe(&health,(uint32_t)now,(int)uartPPM,(int)pwmRaw,temperature,relativeHumidity,envValid);
   unsigned long computeUs=(unsigned long)(micros()-started);
   if(!sampled) return;
+  unsigned long checkpointStarted=micros();
+  healthCheckpointSave();
+  unsigned long checkpointUs=(unsigned long)(micros()-checkpointStarted);
   Serial.print("[HEALTH] state="); Serial.print((int)health.state);
   Serial.print(" samples="); Serial.print(health.count);
   Serial.print(" baseline="); Serial.print(health.pre_step,1);
@@ -882,6 +993,7 @@ void checkOffsetFault(long pwmRaw, long uartPPM, float temperature, float relati
   Serial.print(" advisory_quiet_min="); Serial.print(health.advisory_quiet?(unsigned long)(now-health.advisory_quiet_ms)/60000UL:0UL);
   Serial.print(" advisory_env="); Serial.print(health.advisory_env);
   Serial.print(" evaluate_us="); Serial.print(computeUs);
+  Serial.print(" checkpoint_us="); Serial.print(checkpointUs);
   Serial.print(" free_heap="); Serial.println(ESP.getFreeHeap());
   if(!health.ready) return;
   if(!healthAutoResetAllowed()) {
@@ -895,7 +1007,7 @@ void checkOffsetFault(long pwmRaw, long uartPPM, float temperature, float relati
   Serial.print(" baseline="); Serial.print(health.pre_step,1);
   Serial.print(" age_minutes="); Serial.print((unsigned long)(now-health.candidate_ms)/60000UL);
   Serial.print(" quiet_minutes="); Serial.println((unsigned long)(now-health.quiet_ms)/60000UL);
-  sendSoftResetUART();
+  sendSoftResetUART(RJ_SENSOR_AUTOMATIC);
 }
 
 BLYNK_WRITE(V20)
@@ -978,7 +1090,7 @@ BLYNK_WRITE(V22)
   {
     Serial.println("[BLYNK] V22: manual sensor soft reset requested by dashboard");
 
-    sendSoftResetUART();
+    sendSoftResetUART(RJ_SENSOR_MANUAL);
 
     /* Write 0 back to V22 so the button does not stay
      * latched at 1 and accidentally re-trigger on the
@@ -1250,7 +1362,9 @@ float getAdaptiveAlpha(float delta)
 
 void sendTelemetryHeartbeat()
 {
-  telemetryHeartbeat++;
+  // The timer is scheduled every second but sensor reads can delay callbacks.
+  // Use elapsed uptime instead of counting callbacks that may be skipped.
+  telemetryHeartbeat = millis()/1000UL;
 
   if (Blynk.connected())
   {
@@ -1261,6 +1375,12 @@ void sendTelemetryHeartbeat()
 
 void sendUptime()
 {
+  bool connectedBeforeRetry=WiFi.status()==WL_CONNECTED && Blynk.connected();
+  if(blynkPreviouslyConnected && blynkWasConnected && !connectedBeforeRetry) {
+    if(blynkDisconnectCount<65535) ++blynkDisconnectCount;
+    blynkWasConnected=false;
+    Serial.println("[NETWORK] Blynk connection lost; reconnecting without restarting");
+  }
   // Retry without blocking sensor processing for seconds on every cycle.
   static unsigned long lastNetworkAttempt=0;
   static bool attemptedNetwork=false;
@@ -1279,6 +1399,14 @@ void sendUptime()
   if(WiFi.status()==WL_CONNECTED && (!attemptedNtp || (unsigned long)(millis()-lastNtpAttempt)>=60000UL)) {
     attemptedNtp=true; lastNtpAttempt=millis(); timeClient.update();
   }
+  bool nowConnected=WiFi.status()==WL_CONNECTED && Blynk.connected();
+  if(nowConnected) {
+    if(blynkPreviouslyConnected && !blynkWasConnected) Serial.println("[NETWORK] Blynk reconnected");
+    blynkPreviouslyConnected=true;
+  }
+  blynkWasConnected=nowConnected;
+  restartJournalTimeBoot();
+  restartJournalPublish();
 
   if (offsetRecoveryActive) {
     if ((unsigned long)(millis() - offsetResetTime) < HEALTH_RESET_WARMUP) {
@@ -1721,25 +1849,40 @@ void sendUptime()
    * [NEW v6.7] LAYER 11 — Software watchdog check.
    *
    * If no valid reading has been accepted for more than
-   * WATCHDOG_TIMEOUT_MS, log the event and restart.
-   * The check only runs after firstStepDone so that the
-   * watchdog does not fire during the sensor preheat period
-   * on first boot.
+   * WATCHDOG_TIMEOUT_MS, a guarded ESP restart is requested.
+   * The setup initializes the watchdog clock, giving the sensor a full
+   * five-minute startup grace period. RTC guards prevent restart loops.
    * -------------------------------------------------------- */
-  if (firstStepDone &&
-      (millis() - lastValidReadingTime) > WATCHDOG_TIMEOUT_MS)
-  {
-    diagState = "WATCHDOG";
-
-    Serial.println("[WATCHDOG] no valid reading for 5 min — restarting");
-
-    /* Flush serial before restart so the log line is visible */
-    Serial.flush();
-
-    delay(200);
-
-    ESP.restart();
+  if(watchdogRestartBlocked) {
+    if(watchdog_recovery_ready(&watchdogRecovery,(uint32_t)millis(),validMeasurement)) {
+        uint32_t previous=healthRtc.watchdogMarker;healthRtc.watchdogMarker=0;
+        if(healthSaveRtc()){watchdogRestartBlocked=false;watchdog_recovery_clear(&watchdogRecovery);Serial.println("[WATCHDOG] rearmed after 30 minutes of accepted readings");}
+        else healthRtc.watchdogMarker=previous;
+    }
   }
+  static bool watchdogBlockedReported=false;
+  if (watchdog_timed_out((uint32_t)millis(),(uint32_t)lastValidReadingTime,WATCHDOG_TIMEOUT_MS))
+  {
+    diagState = "WATCHDOG_BLOCKED";
+    if(!watchdogRestartBlocked && healthRtcAvailable) {
+      uint32_t marker=(restartEventId()&~WATCHDOG_MARKER_BIT)|WATCHDOG_MARKER_BIT;
+      for(unsigned i=0;i<RJ_COUNT;++i)if(restartJournal.events[i].id==marker)marker^=0x10000UL;
+      healthRtc.watchdogMarker=marker;
+      if(healthSaveRtc()) {
+        rj_append(&restartJournal,marker,healthUtcEpoch(),RJ_WATCHDOG_REQUEST);
+        if(restartJournalSave()) {
+          restartJournalPublish();
+          Serial.println("[WATCHDOG] 5 minutes without accepted readings; guarded ESP restart requested");
+          Serial.flush();delay(200);ESP.restart();
+        } else {
+          rj_update(&restartJournal,marker,healthUtcEpoch(),RJ_WATCHDOG_INHIBITED);
+          Serial.println("[WATCHDOG] restart inhibited: event journal unavailable");
+        }
+      } else Serial.println("[WATCHDOG] restart inhibited: RTC guard unavailable");
+      watchdogRestartBlocked=true;
+    }
+    if(!watchdogBlockedReported){Serial.println("[WATCHDOG] additional restarts blocked until 30 minutes of accepted readings");watchdogBlockedReported=true;}
+  } else watchdogBlockedReported=false;
 
   updateArray();
 
@@ -2002,17 +2145,7 @@ void sendUptime()
   if (counterLoos < 10)
     counterLoos++;
 
-  // Retain the existing nightly reboot, but persist its day before restart.
-  // The previous RAM-only flag was cleared by ESP.restart() and could loop.
-  if (!health.candidate && !offsetRecoveryActive && healthRtcAvailable && healthClockValid() && timeClient.getHours()==2 &&
-      timeClient.getMinutes()==1 && timeClient.getSeconds()>1 && timeClient.getSeconds()<18) {
-    uint32_t today=(uint32_t)timeClient.getEpochTime()/86400UL;
-    if (healthRtc.dailyDay!=today) {
-      healthRtc.dailyDay=today;
-      if(healthSaveRtc()) { Serial.println("[DAILY] scheduled restart"); Serial.flush(); delay(50); ESP.restart(); }
-      else Serial.println("[DAILY] skipped: unable to persist restart guard");
-    }
-  }
+  // No scheduled reboot: normal uptime does not reset learned history.
 
 }
 
@@ -2030,6 +2163,13 @@ void setup()
   Serial.println("===== BOOT START =====");
   Serial.print("Firmware version: ");
   Serial.println(FIRMWARE_VERSION);
+  const struct rst_info *resetInfo=ESP.getResetInfoPtr();
+  bootResetReason=resetInfo && resetInfo->reason<=6?(uint8_t)resetInfo->reason:255;
+  Serial.print("[BOOT] ESP reset reason: ");Serial.println(ESP.getResetReason());
+  ch_init(&health);
+  healthLoadRtc();
+  restartJournalBegin();
+  healthCheckpointBegin();
 
   /* [NEW v6.8] Initialise SoftwareSerial for MH-Z19 UART.
    * Must be called before the first sendUptime() runs.
@@ -2064,17 +2204,11 @@ void setup()
 
   Blynk.config(auth, server, MY_BLYNK_PORT);
   connectToWiFi();
-  ch_init(&health);
-  healthLoadRtc();
   timeClient.begin();
 
   lastDailyReset = millis();
 
-  /* [NEW v6.7] Initialize watchdog clock at boot.
-   * Set to millis() so the watchdog does not fire
-   * during the preheat period before firstStepDone
-   * is set. The actual watchdog is only checked after
-   * firstStepDone becomes true. */
+  /* Start the five-minute accepted-reading grace period at boot. */
   lastValidReadingTime = millis();
 
   /* [NEW v6.7] Initialize median buffer to a safe

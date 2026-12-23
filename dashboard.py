@@ -1,4 +1,5 @@
 # Blynk CO2 Dashboard for Windows PC
+# v2.9 — Restart event journal, graph markers and connection-change logging.
 # v2.8 — Reset CO2 sensor + WiFi RSSI signal strength display in bottom bar (V14) + 
 #        add few more variables into secret.h + Fix to ABC button
 
@@ -159,6 +160,9 @@ from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 import matplotlib.ticker as mticker
 import numpy as np
+from restart_events import (RestartStore, parse_journal, event_description,
+                            nearest_marker, plot_restart_markers,
+                            infer_recorded_boots, combine_markers)
 
 # ============================================================
 # READ IP ADDRESS OF BLYNK SERVER FROM secrets.h
@@ -254,6 +258,7 @@ HEARTBEAT_TIMEOUT_S = 5.5  # allows unchanged cooperative PWM reads to finish
 #UPDATE_INTERVAL_MS = 5000
 
 CSV_LOG_FILE = "co2_log.csv"
+RESTART_EVENTS_FILE = "restart_events.csv"
 TXT_LOG_FILE = "engineering_log.txt"
 
 # ============================================================
@@ -773,6 +778,11 @@ def _schedule_trim():
     """
 
     trim_log_files()
+    if restart_store is not None:
+        try:
+            restart_store.prune(days=LOG_RETENTION_DAYS)
+        except OSError as exc:
+            log_txt(f"[RESTART] Event retention failed: {type(exc).__name__}")
 
     app.after(LOG_TRIM_INTERVAL_MS, _schedule_trim)
 
@@ -1150,6 +1160,15 @@ def download_blynk_history():
 # ============================================================
 
 current_df = None
+restart_markers = []
+restart_hover = None
+restart_hover_id = None
+restart_network_state = None
+try:
+    restart_store = RestartStore(RESTART_EVENTS_FILE)
+except (OSError, csv.Error, UnicodeError) as exc:
+    restart_store = None
+    log_txt(f"[RESTART] Event history unavailable: {type(exc).__name__}")
 
 # ============================================================
 # CO2 COLOUR HELPER
@@ -1729,6 +1748,7 @@ _last_heartbeat_value = None
 _last_heartbeat_activity = None
 _last_live_wallclock = None
 _health_failure_streak = 0
+_last_connection_signature = None
 
 
 def _fetch_worker():
@@ -1756,7 +1776,10 @@ def _fetch_worker():
             for name, pin in pin_map
         }
 
-        failed = [name for name, value in result.items() if value is None]
+        # Optional for older firmware: absence of V24 is not a sensor failure.
+        result["restart_journal"] = read_virtual_pin(24, DATA_HTTP_TIMEOUT_S, False)
+        failed = [name for name, value in result.items()
+                  if name != "restart_journal" and value is None]
         if failed:
             elapsed = time.monotonic() - cycle_started
             log_txt(
@@ -2375,13 +2398,18 @@ def _apply_connection_status(status):
     """Apply server, Blynk-session, and fresh-telemetry states."""
 
     global _server_link_state, _blynk_device_state, _heartbeat_is_fresh
-    global _device_connected, _last_server_seen, _last_device_seen
+    global _device_connected, _last_server_seen, _last_device_seen, _last_connection_signature
 
     checked_at = status.get("checked_at", datetime.now())
     _server_link_state = bool(status.get("server_connected"))
     _blynk_device_state = status.get("blynk_connected")
     _heartbeat_is_fresh = bool(status.get("heartbeat_fresh"))
     _device_connected = bool(status.get("device_connected"))
+    signature = (_server_link_state, _blynk_device_state, _heartbeat_is_fresh, _device_connected)
+    if signature != _last_connection_signature:
+        log_txt(f"[CONNECTION] server={signature[0]} blynk_device={signature[1]} "
+                f"heartbeat_fresh={signature[2]} device_live={signature[3]}")
+        _last_connection_signature = signature
     blynk_connected = _blynk_device_state
     heartbeat_fresh = _heartbeat_is_fresh
     last_live = status.get("last_live")
@@ -2481,6 +2509,47 @@ def on_graph_click(event):
 
 canvas.mpl_connect("button_press_event", on_graph_click)
 
+
+def on_restart_hover(event):
+    """Show a tooltip only when the cursor is close to a restart marker."""
+    global restart_hover_id
+    if restart_hover is None:
+        return
+    selected = None
+    if event.inaxes == ax and event.x is not None and event.ydata is not None:
+        candidates = [(ax.transData.transform((mdates.date2num(when), event.ydata))[0],
+                       (when, item)) for when, item in restart_markers]
+        selected = nearest_marker(candidates, event.x, max_distance=8)
+    selected_id = selected[1]['id'] if selected else None
+    if selected_id == restart_hover_id:
+        return
+    restart_hover_id = selected_id
+    if selected:
+        when, item = selected
+        title, reason = event_description(item)
+        restart_hover.xy = (when, event.ydata)
+        time_note = 'first observed; approximate' if item['code'] == 250 else 'device clock; approximate'
+        text = f"{title}\n{when:%Y-%m-%d %H:%M:%S} ({time_note})\n{reason}"
+        if current_df is not None and not current_df.empty:
+            delta = (current_df['timestamp'] - when).abs()
+            idx = delta.idxmin()
+            if delta.loc[idx] <= timedelta(seconds=30):
+                row = current_df.loc[idx]
+                try:
+                    value = float(row['co2'])
+                    if np.isfinite(value):
+                        text += f"\nNearest recorded CO2: {value:.1f} ppm at {row['timestamp']:%H:%M:%S}"
+                except (ValueError, TypeError, KeyError):
+                    pass
+        restart_hover.set_text(text)
+        restart_hover.set_visible(True)
+    else:
+        restart_hover.set_visible(False)
+    canvas.draw_idle()
+
+
+canvas.mpl_connect("motion_notify_event", on_restart_hover)
+
 # ============================================================
 # PROCESS RESULT
 # ============================================================
@@ -2500,7 +2569,8 @@ def _process_result(result):
     and graph. Called on the main thread only.
     """
 
-    global current_df, abc_refresh_counter
+    global current_df, abc_refresh_counter, restart_network_state
+    global restart_markers, restart_hover, restart_hover_id
 
     try:
         log_txt("Processing sensor data on main thread")
@@ -2511,6 +2581,23 @@ def _process_result(result):
         msg      = result.get("msg")
         co2_uart = result.get("co2_uart")
         rssi     = result.get("rssi")   # [NEW v6.12] WiFi RSSI in dBm
+
+        # V24 is an optional bounded journal from firmware 6.17+. Cached pin
+        # values are accepted only while fresh heartbeat confirms the device.
+        journal = parse_journal(result.get("restart_journal")) if _device_connected else None
+        if journal is not None and restart_store is not None:
+            try:
+                for event in restart_store.ingest(journal['events']):
+                    title, reason = event_description(event)
+                    when = (datetime.fromtimestamp(event['epoch']).strftime('%Y-%m-%d %H:%M:%S')
+                            if event['epoch'] else 'unknown time; awaiting device clock')
+                    log_txt(f"[RESTART] {title}: {reason}; time={when}; event={event['id']}")
+                network_state = (journal['boot_id'], journal['network_losses'], journal['resume'])
+                if network_state != restart_network_state:
+                    log_txt(f"[DEVICE] boot={journal['boot_id']} network_losses={journal['network_losses']} checkpoint={journal['resume']}")
+                    restart_network_state = network_state
+            except (OSError, csv.Error, ValueError, OverflowError) as exc:
+                log_txt(f"[RESTART] Event logging failed: {type(exc).__name__}")
 
         if temp is not None:
             label_temp_value.configure(text=f"{float(temp):.1f} °C")
@@ -2833,6 +2920,18 @@ def _process_result(result):
                         )
                     )
 
+                # Each journal event has a stable ID. A planned restart and
+                # its later confirmation update one event, not two lines.
+                journal_markers = restart_store.visible(cutoff, datetime.now()) if restart_store else []
+                restart_markers = combine_markers(journal_markers, infer_recorded_boots(df))
+                plot_restart_markers(ax, restart_markers)
+                restart_hover_id = None
+                restart_hover = ax.annotate('', xy=(0, 0), xytext=(12, 12),
+                    textcoords='offset points', color='#f1f5f9', fontsize=9,
+                    bbox=dict(boxstyle='round,pad=0.4', fc='#202c3e', ec='#94a3b8'),
+                    arrowprops=dict(arrowstyle='->', color='#94a3b8'), zorder=10)
+                restart_hover.set_visible(False)
+
                 ax.legend(
                     facecolor="#0f1623",
                     edgecolor="#1a2332",
@@ -2912,7 +3011,7 @@ def _process_result(result):
 # ============================================================
 
 log_txt("================================================")
-log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING")
+log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.9")
 log_txt("================================================")
 
 log_txt(f"BLYNK SERVER: {BLYNK_SERVER}:{BLYNK_PORT}")
