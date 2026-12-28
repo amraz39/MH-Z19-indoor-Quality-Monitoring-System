@@ -36,6 +36,91 @@ def event_description(event):
     return title, detail
 
 
+def event_explanation(event):
+    """Explain what the reset code establishes, without inventing a cause."""
+    code = event.get('code')
+    if code == 1:
+        return ('Hardware watchdog expired; the ESP8266 restarted.\n'
+                'Exact stalled operation and underlying cause are unknown.\n'
+                'This is not a CO2 health-detector reset command.')
+    if code == 3:
+        return ('ESP8266 software watchdog expired; exact stalled operation unknown.\n'
+                'This is not a CO2 health-detector reset command.')
+    if code == 21:
+        return 'Firmware requested an ESP8266 restart after no accepted readings for five minutes.'
+    if code == 20:
+        return 'Firmware requested a restart after no accepted readings for five minutes; confirmation pending.'
+    if code == 30:
+        return 'Manual CO2 sensor reset command sent; sensor acceptance is not confirmed.'
+    if code == 31:
+        return 'Automatic CO2 sensor reset command sent after health checks; sensor acceptance is not confirmed.'
+    if code == 101:
+        return 'Recovery was requested, but boot reported hardware watchdog; exact cause unknown.'
+    return ''
+
+
+WATCHDOG_STAGES = {1:'Between traced operations', 2:'WiFi/Blynk connection', 3:'NTP update',
+                   4:'Temperature/humidity read', 5:'CO2 PWM read', 6:'CO2 UART read',
+                   7:'CO2 health check and checkpoint', 8:'Blynk data publication', 9:'Startup'}
+
+
+def parse_watchdog_trace(value, journal):
+    """Accept only a trace paired with this fresh journal's watchdog boot."""
+    if not isinstance(value, str) or not journal:
+        return None
+    match = re.fullmatch(r'WD1,([0-9a-fA-F]{8}),([0-9]{1,2})', value)
+    if not match:
+        return None
+    event_id, stage = match.group(1).lower(), int(match.group(2))
+    if event_id != journal['boot_id'] or stage not in WATCHDOG_STAGES:
+        return None
+    if not any(e['id'] == event_id and e['code'] in (1, 3, 101, 103) for e in journal['events']):
+        return None
+    return event_id, stage
+
+
+class WatchdogTraceStore:
+    def __init__(self, path):
+        self.path, self.stages = path, {}
+        if os.path.exists(path):
+            with open(path, newline='', encoding='utf-8') as f:
+                for row in csv.DictReader(f):
+                    try:
+                        if re.fullmatch(r'[0-9a-f]{8}', row['id']) and int(row['stage']) in WATCHDOG_STAGES:
+                            self.stages[row['id']] = int(row['stage'])
+                    except (KeyError, ValueError, TypeError):
+                        pass
+    def ingest(self, trace):
+        if trace is None or self.stages.get(trace[0]) == trace[1]:
+            return False
+        event_id, stage = trace
+        header = not os.path.exists(self.path) or os.path.getsize(self.path) == 0
+        with open(self.path, 'a', newline='', encoding='utf-8') as f:
+            writer=csv.writer(f)
+            if header: writer.writerow(('id','stage'))
+            writer.writerow((event_id,stage))
+        self.stages[event_id] = stage
+        return True
+
+
+def previous_observation(frame, when):
+    """Last logged pre-event sample within 30 s; it may be cached telemetry."""
+    if frame is None or frame.empty or not {'timestamp', 'co2', 'message'}.issubset(frame.columns):
+        return None
+    eligible = frame[(frame['timestamp'] < when) & (frame['timestamp'] >= when - timedelta(seconds=30))]
+    if eligible.empty:
+        return None
+    row = eligible.sort_values('timestamp').iloc[-1]
+    try:
+        value = float(row['co2'])
+        if not (0 <= value <= 5500):
+            return None
+    except (ValueError, TypeError):
+        return None
+    message = str(row['message'])[:180].replace('\n', ' ')
+    return f"Last logged before event: {value:.1f} ppm at {row['timestamp']:%H:%M:%S}; {message} (may be cached)"
+
+
 def nearest_marker(markers, cursor_x, max_distance=7):
     """Return the closest (pixel_x, event) marker within the hover radius."""
     if not markers:

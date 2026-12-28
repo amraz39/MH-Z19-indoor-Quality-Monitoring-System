@@ -5,13 +5,16 @@
  * Blynk platform/library: MIT licensed by its authors.
  */
 
-#define FIRMWARE_VERSION "6.17.0"
+#define FIRMWARE_VERSION "6.20.0"
 #define BLYNK_PRINT Serial
 
 #include "co2_health.h"
 #include "co2_checkpoint.h"
+#include "watchdog_breadcrumb.h"
 #include "restart_journal.h"
 #include "watchdog_policy.h"
+#include "pwm_capture.h"
+#include "sensor_freshness.h"
 #include <ESP8266WiFi.h>
 #include <BlynkSimpleEsp8266.h>
 #include <SimpleTimer.h>
@@ -41,7 +44,7 @@
  *
  * New wires to add (PWM wire on GPIO14 is unchanged):
  *
- *   MH-Z19 TX  →  GPIO13 (D3)  — receives data from sensor
+ *   MH-Z19 TX  →  GPIO13 (D7)  — receives data from sensor
  *   MH-Z19 RX  →  GPIO15 (D8)  — sends commands to sensor
  *
  * GPIO15 has a 10k pull-down on the board. It stays LOW
@@ -49,7 +52,7 @@
  *
  * ============================================================ */
 
-#define SW_UART_RX  13          // GPIO0  / D3  ← MH-Z19 TX  (pull-up, boot-safe because UART idles HIGH) / Virtual PIN = 13 (UART CO2 reading / MH-Z19 → ESP8266 → Blynk)
+#define SW_UART_RX  13          // GPIO13 / D7  ← MH-Z19 TX  (pull-up, boot-safe because UART idles HIGH) / Virtual PIN = 13 (UART CO2 reading / MH-Z19 → ESP8266 → Blynk)
 #define SW_UART_TX  15          // GPIO15 / D8  → MH-Z19 RX  (no virtual PIN as this one is used for transmitting commands / ESP8266 → MH-Z19)
 
 /* [NEW v6.8] SoftwareSerial object for MH-Z19 UART */
@@ -98,6 +101,9 @@ float t = 0;
 
 float smoothTemp = 0;
 float smoothHum  = 0;
+static bool envHasReading=false, co2Fresh=false;
+static uint32_t envLastValidMs=0, coldWarmupStart=0;
+static bool coldWarmupRequired=false;
 float smoothPPM  = 400;
 
 // lastValidPPM: the last reading that passed ALL validation checks.
@@ -112,19 +118,9 @@ bool firstStepDone = false;
  * DAILY BASELINE TRACKING
  * ============================================================ */
 
-float dailyMinPPM = 400;
+float dailyMinPPM = 5501; // Above the accepted sensor range until the first reading.
 
 unsigned long lastDailyReset = 0;
-
-/* ============================================================
- * ABC RECOVERY
- * ============================================================ */
-
-bool abcRecoveryMode = false;
-
-unsigned long abcRecoveryStart = 0;
-
-int stableRecoveryCounter = 0;
 
 /* ============================================================
  * [NEW v6.8] ABC STATE TRACKING
@@ -134,7 +130,8 @@ int stableRecoveryCounter = 0;
  *
  * Updated by BLYNK_WRITE(V21) when the dashboard toggles it.
  * Written to V21 every sendUptime() cycle so the dashboard
- * button always shows the correct state after any restart.
+ * button displays this firmware-side assumption after any restart.
+ * The sensor state is not read back or independently verified.
  *
  * There is no UART command to READ the current ABC state
  * from the sensor. The firmware tracks it as a software
@@ -376,103 +373,34 @@ void connectToWiFi()
  * READ CO2 PWM
  * ============================================================ */
 
+// Two edges per cycle are captured in the background. The ISR only updates
+// fixed-size state; validation and publication remain in the main loop.
+static volatile PwmCapture pwmCapture;
+static uint32_t pwmConsumedSequence=0;
+void IRAM_ATTR onCO2PWMEdge() {
+  pwm_capture_edge(&pwmCapture,(uint32_t)micros(),digitalRead(pwmPin)==HIGH);
+}
 long readCO2PWM()
 {
-  unsigned long syncStart = micros();
-
-  while (digitalRead(pwmPin) == HIGH)
-  {
-    if ((micros() - syncStart) > 1200000UL)
-    {
-      diagState = "PWM_INVALID";
-
-      Serial.println("[CO2] sync timeout");
-
-      return -1;
-    }
-  }
-
-  unsigned long th_us = pulseIn(pwmPin, HIGH, 2000000UL);
-
-  if (th_us == 0)
-  {
-    diagState = "HIGH_TIMEOUT";
-
-    Serial.println("[CO2] HIGH timeout");
-
+  uint32_t highUs,lowUs,sampleUs,sequence;
+  noInterrupts();
+  highUs=pwmCapture.sample_high_us; lowUs=pwmCapture.sample_low_us;
+  sampleUs=pwmCapture.sample_us; sequence=pwmCapture.sequence;
+  interrupts();
+  if(sequence==pwmConsumedSequence || (uint32_t)((uint32_t)micros()-sampleUs)>2500000UL) {
+    diagState="PWM_INVALID";
     return -1;
   }
-
-  unsigned long tl_us = pulseIn(pwmPin, LOW, 2000000UL);
-
-  if (tl_us == 0)
-  {
-    diagState = "LOW_TIMEOUT";
-
-    Serial.println("[CO2] LOW timeout");
-
+  pwmConsumedSequence=sequence;
+  int ppm=pwm_capture_ppm(highUs,lowUs);
+  if(ppm<0) {
+    diagState="PWM_INVALID";
+    Serial.println("[CO2] PWM cycle invalid");
     return -1;
   }
-
-  long th_ms = th_us / 1000UL;
-  long tl_ms = tl_us / 1000UL;
-
-  long cycle_ms = th_ms + tl_ms;
-
-  if (cycle_ms < 850 || cycle_ms > 1150)
-  {
-    diagState = "PWM_INVALID";
-
-    Serial.print("[CO2] cycle rejected TH=");
-    Serial.print(th_ms);
-
-    Serial.print(" TL=");
-    Serial.print(tl_ms);
-
-    Serial.print(" SUM=");
-    Serial.println(cycle_ms);
-
-    return -1;
-  }
-
-  long denom = cycle_ms - 4;
-
-  if (denom <= 0)
-  {
-    diagState = "PWM_INVALID";
-
-    return -1;
-  }
-
-  long ppm =
-    (long)(
-      5000.0f *
-      (float)(th_ms - 2) /
-      (float)denom
-    );
-
-  if (ppm < 0 || ppm > 5500)
-  {
-    diagState = "PPM_RANGE";
-
-    Serial.print("[CO2] ppm invalid=");
-    Serial.println(ppm);
-
-    return -1;
-  }
-
-  Serial.print("[CO2] TH=");
-  Serial.print(th_ms);
-
-  Serial.print(" TL=");
-  Serial.print(tl_ms);
-
-  Serial.print(" SUM=");
-  Serial.print(cycle_ms);
-
-  Serial.print(" PPM=");
-  Serial.println(ppm);
-
+  Serial.print("[CO2] TH=");Serial.print(highUs/1000UL);
+  Serial.print(" TL=");Serial.print(lowUs/1000UL);
+  Serial.print(" PPM=");Serial.println(ppm);
   return ppm;
 }
 
@@ -676,9 +604,10 @@ void setABC(bool enable)
     uartSerial.write(off, 9);
   }
 
+  // This is the command the firmware sent, not a sensor readback.
   abcEnabled = enable;
 
-  Serial.print("[ABC] set to: ");
+  Serial.print("[ABC] command sent; sensor state not verified: ");
   Serial.println(enable ? "ENABLED" : "DISABLED");
 }
 
@@ -746,6 +675,26 @@ static const uint32_t WATCHDOG_MARKER_BIT=0x80000000UL;
 static uint16_t blynkDisconnectCount=0;
 static bool blynkPreviouslyConnected=false, blynkWasConnected=false;
 static const uint32_t HEALTH_RTC_MAGIC = 0x484C5431UL;
+// Only one aligned RTC word is updated on stage transitions, never flash.
+// The low byte contains the last four bits of packed CO2 history and is preserved.
+static uint8_t watchdogLastStage=WB_NONE, watchdogBootStage=WB_NONE;
+static uint32_t watchdogTraceMaxUs=0;
+static void watchdogTrace(uint8_t stage) {
+  if(stage==watchdogLastStage)return;
+  uint32_t started=micros(), word=0;
+  if(ESP.rtcUserMemoryRead(111,&word,4)) {
+    word=wb_encode(word,stage);
+    if(ESP.rtcUserMemoryWrite(111,&word,4)) watchdogLastStage=stage;
+  }
+  uint32_t duration=(uint32_t)(micros()-started);
+  if(duration>watchdogTraceMaxUs)watchdogTraceMaxUs=duration;
+}
+static void watchdogTraceBoot() {
+  uint32_t word=0;
+  if((bootResetReason==1 || bootResetReason==3) && ESP.rtcUserMemoryRead(111,&word,4)) watchdogBootStage=wb_decode(word);
+  Serial.print("[WATCHDOG] last recorded stage: ");Serial.println(wb_name(watchdogBootStage));
+  watchdogTrace(WB_BOOT);
+}
 static uint32_t healthRtcCheck(uint32_t magic, uint32_t lastSoft, uint32_t watchdogMarker) { return magic ^ lastSoft ^ watchdogMarker ^ 0x6C19A5E3UL; }
 static bool healthSaveRtc() {
   healthRtc.check=healthRtcCheck(healthRtc.magic,healthRtc.lastSoftEpoch,healthRtc.watchdogMarker);
@@ -863,6 +812,12 @@ static void healthCheckpointTryRestore(unsigned long now,int uart,int pwm) {
 static void healthCheckpointSave() {
   if(!healthClockValid() || !healthRtcAvailable || !health.count)return;
   ch_checkpoint_pack(&healthCheckpoint,&health,(uint32_t)timeClient.getEpochTime());
+  uint32_t traceWord=0;
+  if(ESP.rtcUserMemoryRead(111,&traceWord,4) && wb_decode(traceWord)!=WB_NONE) {
+    healthCheckpoint.packed[293]=(uint8_t)(traceWord>>8);
+    healthCheckpoint.packed[294]=(uint8_t)(traceWord>>16);
+    healthCheckpoint.packed[295]=(uint8_t)(traceWord>>24);
+  }
   if(!ESP.rtcUserMemoryWrite(32,(uint32_t*)&healthCheckpoint,sizeof(healthCheckpoint))) Serial.println("[HEALTH] checkpoint write failed");
 }
 
@@ -1118,46 +1073,6 @@ void updateDailyMinimum(float ppm)
 }
 
 /* ============================================================
- * ABC DISTURBANCE DETECTION
- * ============================================================ */
-
-bool detectABCDisturbance(float rawPPM)
-{
-  if (!firstStepDone)
-    return false;
-
-  unsigned long uptimeHours = millis() / 3600000UL;
-
-  bool suspiciousTimeWindow =
-      (uptimeHours >= 20 && uptimeHours <= 28);
-
-  bool hugeJump =
-      abs(rawPPM - lastValidPPM) > 1200;
-
-  bool dailyBaselineGood =
-      dailyMinPPM < 650;
-
-  bool suspiciousHigh =
-      rawPPM > 1800;
-
-  if (
-      suspiciousTimeWindow &&
-      hugeJump &&
-      dailyBaselineGood &&
-      suspiciousHigh
-     )
-  {
-    diagState = "ABC_RECOVERY";
-
-    Serial.println("[ABC] suspicious recalibration disturbance");
-
-    return true;
-  }
-
-  return false;
-}
-
-/* ============================================================
  * ARRAY UPDATE
  * ============================================================ */
 
@@ -1301,9 +1216,9 @@ float getAdaptiveRateLimit()
   if (!firstStepDone)
     return 700.0f;
 
-  /* Wider in the known ABC recalibration time window */
+  /* Wider in the legacy ABC window only if firmware currently assumes ABC on. */
   unsigned long uptimeHours = millis() / 3600000UL;
-  if (uptimeHours >= 20 && uptimeHours <= 28)
+  if (abcEnabled && uptimeHours >= 20 && uptimeHours <= 28)
     return 800.0f;
 
   /* Wider when strong downward trend detected:
@@ -1373,8 +1288,10 @@ void sendTelemetryHeartbeat()
 }
 
 
-void sendUptime()
+// Small helpers retain the original cycle order and state transitions.
+static void serviceNetworkAndJournal()
 {
+  watchdogTrace(WB_NETWORK);
   bool connectedBeforeRetry=WiFi.status()==WL_CONNECTED && Blynk.connected();
   if(blynkPreviouslyConnected && blynkWasConnected && !connectedBeforeRetry) {
     if(blynkDisconnectCount<65535) ++blynkDisconnectCount;
@@ -1397,7 +1314,7 @@ void sendUptime()
   static unsigned long lastNtpAttempt=0;
   static bool attemptedNtp=false;
   if(WiFi.status()==WL_CONNECTED && (!attemptedNtp || (unsigned long)(millis()-lastNtpAttempt)>=60000UL)) {
-    attemptedNtp=true; lastNtpAttempt=millis(); timeClient.update();
+    attemptedNtp=true; lastNtpAttempt=millis(); watchdogTrace(WB_NTP); timeClient.update(); watchdogTrace(WB_NETWORK);
   }
   bool nowConnected=WiFi.status()==WL_CONNECTED && Blynk.connected();
   if(nowConnected) {
@@ -1406,24 +1323,47 @@ void sendUptime()
   }
   blynkWasConnected=nowConnected;
   restartJournalTimeBoot();
+  watchdogTrace(WB_PUBLISH);
   restartJournalPublish();
+  // V25 is diagnostic only; boot ID prevents confusing a cached stage with a later boot.
+  static unsigned long lastTracePublish=0; static bool tracePublished=false;
+  if(nowConnected && (!tracePublished || (unsigned long)(millis()-lastTracePublish)>=30000UL)) {
+    char trace[32];snprintf(trace,sizeof(trace),"WD1,%08lx,%u",(unsigned long)bootEventId,(unsigned)watchdogBootStage);
+    Blynk.virtualWrite(25,trace);lastTracePublish=millis();tracePublished=true;
+  }
 
+}
+
+static bool sensorWarmupInProgress()
+{
   if (offsetRecoveryActive) {
     if ((unsigned long)(millis() - offsetResetTime) < HEALTH_RESET_WARMUP) {
       // Do not publish reset defaults as measurements; server retains last value.
-      Blynk.virtualWrite(VirtualPinMSG, "Sensor warming up [OFFSET_RECOVERY]");
-      return;
+      if(envHasReading) { Blynk.virtualWrite(10,smoothTemp); Blynk.virtualWrite(11,smoothHum); }
+      Blynk.virtualWrite(13,"N/A");
+      Blynk.virtualWrite(21,abcEnabled ? 1 : 0);
+      const bool envOk=sensor_fresh(envHasReading,(uint32_t)millis(),envLastValidMs,ENV_FRESHNESS_MS);
+      Blynk.virtualWrite(VirtualPinMSG,envOk?"Sensor warming up [OFFSET_RECOVERY]":"Sensor warming up [OFFSET_RECOVERY] [DHT_STALE]");
+      watchdogTrace(WB_IDLE);
+      return true;
     }
     offsetRecoveryActive = false;
     lastValidReadingTime = millis();
     Serial.println("[HEALTH] provisional post-reset warm-up complete");
   }
 
+  return false;
+}
+
+static void readEnvironment()
+{
+  watchdogTrace(WB_ENVIRONMENT);
   h = dht.readHumidity();
   t = dht.readTemperature();
 
   if (!isnan(h) && !isnan(t))
   {
+    envHasReading=true; envLastValidMs=(uint32_t)millis();
     if (firstStepDone)
     {
       smoothHum  = smoothHum  * 0.7f + h * 0.3f;
@@ -1436,9 +1376,242 @@ void sendUptime()
     }
   }
 
-  long rawPPM = readCO2PWM();
-  const long pwmRawForHealth = rawPPM;
+}
 
+static void serviceReadingWatchdog(bool validMeasurement)
+{
+  /* --------------------------------------------------------
+   * [NEW v6.7] LAYER 11 — Software watchdog check.
+   *
+   * If no valid reading has been accepted for more than
+   * WATCHDOG_TIMEOUT_MS, a guarded ESP restart is requested.
+   * The setup initializes the watchdog clock, giving the sensor a full
+   * five-minute startup grace period. RTC guards prevent restart loops.
+   * -------------------------------------------------------- */
+  if(watchdogRestartBlocked) {
+    if(watchdog_recovery_ready(&watchdogRecovery,(uint32_t)millis(),validMeasurement)) {
+        uint32_t previous=healthRtc.watchdogMarker;healthRtc.watchdogMarker=0;
+        if(healthSaveRtc()){watchdogRestartBlocked=false;watchdog_recovery_clear(&watchdogRecovery);Serial.println("[WATCHDOG] rearmed after 30 minutes of accepted readings");}
+        else healthRtc.watchdogMarker=previous;
+    }
+  }
+  static bool watchdogBlockedReported=false;
+  if (watchdog_timed_out((uint32_t)millis(),(uint32_t)lastValidReadingTime,WATCHDOG_TIMEOUT_MS))
+  {
+    diagState = "WATCHDOG_BLOCKED";
+    if(!watchdogRestartBlocked && healthRtcAvailable) {
+      uint32_t marker=(restartEventId()&~WATCHDOG_MARKER_BIT)|WATCHDOG_MARKER_BIT;
+      for(unsigned i=0;i<RJ_COUNT;++i)if(restartJournal.events[i].id==marker)marker^=0x10000UL;
+      healthRtc.watchdogMarker=marker;
+      if(healthSaveRtc()) {
+        rj_append(&restartJournal,marker,healthUtcEpoch(),RJ_WATCHDOG_REQUEST);
+        if(restartJournalSave()) {
+          restartJournalPublish();
+          Serial.println("[WATCHDOG] 5 minutes without accepted readings; guarded ESP restart requested");
+          Serial.flush();delay(200);ESP.restart();
+        } else {
+          rj_update(&restartJournal,marker,healthUtcEpoch(),RJ_WATCHDOG_INHIBITED);
+          Serial.println("[WATCHDOG] restart inhibited: event journal unavailable");
+        }
+      } else Serial.println("[WATCHDOG] restart inhibited: RTC guard unavailable");
+      watchdogRestartBlocked=true;
+    }
+    if(!watchdogBlockedReported){Serial.println("[WATCHDOG] additional restarts blocked until 30 minutes of accepted readings");watchdogBlockedReported=true;}
+  } else watchdogBlockedReported=false;
+
+}
+
+static void updateIndicatorsAndAirMessage()
+{
+  if (smoothPPM <= 1000)
+  {
+    digitalWrite(ledPinG, HIGH);
+    digitalWrite(ledPinO, LOW);
+    digitalWrite(ledPinR, LOW);
+  }
+  else if (smoothPPM <= 1500)
+  {
+    digitalWrite(ledPinG, LOW);
+    digitalWrite(ledPinO, HIGH);
+    digitalWrite(ledPinR, LOW);
+  }
+  else
+  {
+    digitalWrite(ledPinG, LOW);
+    digitalWrite(ledPinO, LOW);
+    digitalWrite(ledPinR, HIGH);
+  }
+
+  if (abs(lrCoef[0]) < 0.000005)
+  {
+    userMsg =
+      (smoothPPM < 1000) ? "Vzduch je dobry." :
+      (smoothPPM < 1500) ? "Zacni vetrat." :
+                           "Kriticka kvalita!";
+  }
+  else if (lrCoef[0] > 0)
+  {
+    userMsg =
+      (smoothPPM < 1000) ? "Vzduch sa zhorsuje." :
+      (smoothPPM < 1500) ? "Zacni vetrat." :
+                           "Vetraj ihned!";
+  }
+  else
+  {
+    userMsg =
+      (smoothPPM < 1000) ? "Vzduch je dobry." :
+      (smoothPPM < 1500) ? "Kvalita sa zlepsuje." :
+                           "Pokracuj vo vetrani.";
+  }
+
+}
+
+static void publishPrimaryMeasurements()
+{
+  if(envHasReading) {
+    Blynk.virtualWrite(10, smoothTemp);
+    Blynk.virtualWrite(11, smoothHum);
+  }
+  // Never publish the 400 ppm initializer if PWM has not produced a valid value.
+  if (firstStepDone && co2Fresh) Blynk.virtualWrite(12, smoothPPM);
+
+  /* --------------------------------------------------------
+   * [NEW v6.12] WIFI RSSI — signal strength in dBm.
+   *
+   * Written every cycle so the dashboard can display
+   * live signal strength and quality.
+   * WiFi.RSSI() returns a negative dBm value while
+   * connected; 0 or positive values indicate no reading.
+   * -------------------------------------------------------- */
+
+  Blynk.virtualWrite(14, WiFi.RSSI());
+
+}
+
+static void printCycleDiagnostics()
+{
+  /* ============================================================
+   * SERIAL DIAGNOSTICS
+   * Extended in v6.7 with new protection layer fields.
+   * ============================================================ */
+
+  Serial.println();
+  Serial.println("===================================");
+
+  Serial.print("FW   : ");
+  Serial.println(FIRMWARE_VERSION);
+
+  Serial.print("TEMP : ");
+  Serial.println(smoothTemp);
+
+  Serial.print("HUM  : ");
+  Serial.println(smoothHum);
+
+  Serial.print("RAW  : ");
+  Serial.println(ppm5);
+
+  Serial.print("SMTH : ");
+  Serial.println(smoothPPM);
+
+  Serial.print("LAST : ");
+  Serial.println(lastValidPPM);
+
+  Serial.print("DMIN : ");
+  Serial.println(dailyMinPPM);
+
+  Serial.print("DIAG : ");
+  Serial.println(diagState);
+
+  /* [NEW v6.7] Extended diagnostic fields */
+
+  Serial.print("ALPH : ");           // current adaptive smoothing alpha
+  Serial.println(adaptiveAlpha, 2);
+
+  Serial.print("RLIM : ");           // current adaptive rate-of-change limit (ppm)
+  Serial.println(adaptiveRateLimit, 0);
+
+  Serial.print("MEDY : ");           // median buffer ready (1/0)
+  Serial.println(medianReady ? 1 : 0);
+
+  Serial.print("MEDN : ");           // last computed median value
+  Serial.println(lastComputedMedian);
+
+  Serial.print("MEDC : ");           // median consensus counter
+  Serial.println(medianConsensusCount);
+
+  Serial.print("STCK : ");           // stuck sensor counter / flag
+  Serial.print(stuckCounter);
+  Serial.print(" / ");
+  Serial.println(sensorStuck ? "STUCK" : "OK");
+
+  Serial.print("FLTC : ");           // consecutive faults / latched
+  Serial.print(consecutiveFaults);
+  Serial.print(" / ");
+  Serial.println(faultLatched ? "LATCHED" : "OK");
+
+  Serial.print("TFLT : ");           // total lifetime fault count
+  Serial.println(totalFaultCount);
+
+  Serial.print("TMRJ : ");           // total lifetime median-reject count
+  Serial.println(totalMedianRejectCount);
+
+  Serial.print("WDGT : ");           // watchdog: seconds since last valid reading
+  if (firstStepDone)
+  {
+    Serial.print((millis() - lastValidReadingTime) / 1000UL);
+    Serial.print("s / ");
+    Serial.print(WATCHDOG_TIMEOUT_MS / 1000UL);
+    Serial.println("s limit");
+  }
+  else
+  {
+    Serial.println("not started");
+  }
+
+  Serial.print("RATE : ");           // rate-reject consecutive counter
+  Serial.println(rateRejectCounter);
+
+  /* [NEW v6.8] UART cross-check and ABC state */
+
+  Serial.print("UART : ");           // last UART CO2 reading in ppm
+  if (lastUartPPM >= 0)
+  {
+    Serial.print(lastUartPPM);
+    Serial.print(" ppm  (delta vs PWM: ");
+    Serial.print(lastUartPPM - (long)smoothPPM);
+    Serial.println(")");
+  }
+  else
+  {
+    Serial.println("-1  (not wired or read failed this cycle)");
+  }
+
+  Serial.print("UABC : ");           // ABC enable state
+  Serial.println(abcEnabled ? "ON" : "OFF");
+
+  /* [NEW v6.13] Offset fault diagnostic fields */
+
+  Serial.print("OFST : automatic detector enabled; ");
+  Serial.print(offsetResetCount);
+  Serial.print(" resets");
+  if (offsetRecoveryActive)
+    Serial.print(" [RECOVERING]");
+  Serial.println();
+
+  Serial.println("===================================");
+
+  if (counterLoos < 10)
+    counterLoos++;
+
+  static unsigned long lastTraceStats=0;
+  if((unsigned long)(millis()-lastTraceStats)>=60000UL) {
+    Serial.print("[WATCHDOG] max RTC trace transition us=");Serial.println(watchdogTraceMaxUs);
+    lastTraceStats=millis();watchdogTraceMaxUs=0;
+  }
+}
+
+static void trackPWMQuality(long rawPPM)
+{
   /* --------------------------------------------------------
    * [NEW v6.7] LAYER 7 — Add raw reading to median buffer.
    *
@@ -1505,10 +1678,10 @@ void sendUptime()
     sensorStuck = false;
   }
 
-  // Large valid measurements pass to the existing median/rate consensus.
-  // The old >3000 clamp could permanently reject real sustained high CO2.
-  bool validMeasurement = (rawPPM >= 0);
+}
 
+static void updateFaultLatch(bool validMeasurement)
+{
   // Fault latching applies to invalid measurements, not a flatline suspicion.
   if (validMeasurement)
   {
@@ -1547,6 +1720,16 @@ void sendUptime()
       Serial.println(" consecutive faults");
     }
   }
+}
+
+static bool acceptAndSmoothPWM(long rawPPM)
+{
+  // Large valid measurements pass to the existing median/rate consensus.
+  // The old >3000 clamp could permanently reject real sustained high CO2.
+  bool validMeasurement = (rawPPM >= 0);
+
+  updateFaultLatch(validMeasurement);
+
   /* --------------------------------------------------------
    * [NEW v6.7] LAYER 10 — Get adaptive rate-of-change limit.
    *
@@ -1821,7 +2004,6 @@ void sendUptime()
     hadRecentInvalidMeasurement = true;
 
     if (
-        diagState != "ABC_RECOVERY"  &&
         diagState != "RATE_REJECT"   &&
         diagState != "FAULT_LATCHED" &&  // [NEW v6.7] preserve latched state
         diagState != "SENSOR_STUCK"    // [NEW v6.7] preserve stuck state
@@ -1845,118 +2027,19 @@ void sendUptime()
         adaptiveAlpha           * ppm5;
   }
 
-  /* --------------------------------------------------------
-   * [NEW v6.7] LAYER 11 — Software watchdog check.
-   *
-   * If no valid reading has been accepted for more than
-   * WATCHDOG_TIMEOUT_MS, a guarded ESP restart is requested.
-   * The setup initializes the watchdog clock, giving the sensor a full
-   * five-minute startup grace period. RTC guards prevent restart loops.
-   * -------------------------------------------------------- */
-  if(watchdogRestartBlocked) {
-    if(watchdog_recovery_ready(&watchdogRecovery,(uint32_t)millis(),validMeasurement)) {
-        uint32_t previous=healthRtc.watchdogMarker;healthRtc.watchdogMarker=0;
-        if(healthSaveRtc()){watchdogRestartBlocked=false;watchdog_recovery_clear(&watchdogRecovery);Serial.println("[WATCHDOG] rearmed after 30 minutes of accepted readings");}
-        else healthRtc.watchdogMarker=previous;
-    }
-  }
-  static bool watchdogBlockedReported=false;
-  if (watchdog_timed_out((uint32_t)millis(),(uint32_t)lastValidReadingTime,WATCHDOG_TIMEOUT_MS))
-  {
-    diagState = "WATCHDOG_BLOCKED";
-    if(!watchdogRestartBlocked && healthRtcAvailable) {
-      uint32_t marker=(restartEventId()&~WATCHDOG_MARKER_BIT)|WATCHDOG_MARKER_BIT;
-      for(unsigned i=0;i<RJ_COUNT;++i)if(restartJournal.events[i].id==marker)marker^=0x10000UL;
-      healthRtc.watchdogMarker=marker;
-      if(healthSaveRtc()) {
-        rj_append(&restartJournal,marker,healthUtcEpoch(),RJ_WATCHDOG_REQUEST);
-        if(restartJournalSave()) {
-          restartJournalPublish();
-          Serial.println("[WATCHDOG] 5 minutes without accepted readings; guarded ESP restart requested");
-          Serial.flush();delay(200);ESP.restart();
-        } else {
-          rj_update(&restartJournal,marker,healthUtcEpoch(),RJ_WATCHDOG_INHIBITED);
-          Serial.println("[WATCHDOG] restart inhibited: event journal unavailable");
-        }
-      } else Serial.println("[WATCHDOG] restart inhibited: RTC guard unavailable");
-      watchdogRestartBlocked=true;
-    }
-    if(!watchdogBlockedReported){Serial.println("[WATCHDOG] additional restarts blocked until 30 minutes of accepted readings");watchdogBlockedReported=true;}
-  } else watchdogBlockedReported=false;
+  return validMeasurement;
+}
 
-  updateArray();
-
-  simpLinReg(timeArray, ppmArray, lrCoef, arrayLen);
-
-  if (smoothPPM <= 1000)
-  {
-    digitalWrite(ledPinG, HIGH);
-    digitalWrite(ledPinO, LOW);
-    digitalWrite(ledPinR, LOW);
-  }
-  else if (smoothPPM <= 1500)
-  {
-    digitalWrite(ledPinG, LOW);
-    digitalWrite(ledPinO, HIGH);
-    digitalWrite(ledPinR, LOW);
-  }
-  else
-  {
-    digitalWrite(ledPinG, LOW);
-    digitalWrite(ledPinO, LOW);
-    digitalWrite(ledPinR, HIGH);
-  }
-
-  if (abs(lrCoef[0]) < 0.000005)
-  {
-    userMsg =
-      (smoothPPM < 1000) ? "Vzduch je dobry." :
-      (smoothPPM < 1500) ? "Zacni vetrat." :
-                           "Kriticka kvalita!";
-  }
-  else if (lrCoef[0] > 0)
-  {
-    userMsg =
-      (smoothPPM < 1000) ? "Vzduch sa zhorsuje." :
-      (smoothPPM < 1500) ? "Zacni vetrat." :
-                           "Vetraj ihned!";
-  }
-  else
-  {
-    userMsg =
-      (smoothPPM < 1000) ? "Vzduch je dobry." :
-      (smoothPPM < 1500) ? "Kvalita sa zlepsuje." :
-                           "Pokracuj vo vetrani.";
-  }
-
-  String finalMsg;
-
-  Blynk.virtualWrite(10, smoothTemp);
-  Blynk.virtualWrite(11, smoothHum);
-  // Never publish the 400 ppm initializer if PWM has not produced a valid value.
-  if (firstStepDone) Blynk.virtualWrite(12, smoothPPM);
-
-  /* --------------------------------------------------------
-   * [NEW v6.12] WIFI RSSI — signal strength in dBm.
-   *
-   * Written every cycle so the dashboard can display
-   * live signal strength and quality.
-   * WiFi.RSSI() returns a negative dBm value while
-   * connected; 0 or positive values indicate no reading.
-   * -------------------------------------------------------- */
-
-  Blynk.virtualWrite(14, WiFi.RSSI());
-
+static void readAndPublishUart()
+{
   /* --------------------------------------------------------
    * [NEW v6.8] UART CO2 READ — cross-check against PWM value.
    *
    * Called here, after the full PWM acquisition pipeline,
    * so the two reads cannot interfere with each other.
    *
-   * V13 is written ONLY when readCO2UART() returns a valid
-   * value. If the UART wires are not connected the function
-   * times out and returns -1 every cycle, V13 is never
-   * written, and the dashboard detects UART absent via None.
+   * V13 contains a numeric value after a valid UART read. On a read
+   * failure, publish N/A so the server does not retain a stale number.
    *
    * lastUartPPM is stored globally for the serial diagnostic
    * block below.
@@ -1966,6 +2049,7 @@ void sendUptime()
    * any restart or Blynk reconnect.
    * -------------------------------------------------------- */
 
+  watchdogTrace(WB_UART);
   lastUartPPM = readCO2UART();
 
   if (lastUartPPM >= 0 && firstStepDone)
@@ -1979,18 +2063,31 @@ void sendUptime()
     Serial.print("  DELTA=");
     Serial.println(lastUartPPM - (long)smoothPPM);
   }
+  else if(lastUartPPM < 0) {
+    // Replace the retained V13 value so consumers do not mistake it for live UART.
+    Blynk.virtualWrite(13, "N/A");
+  }
 
+}
+
+static void evaluateHealthAndPublishMessage(long pwmRawForHealth, String &finalMsg)
+{
   /* --------------------------------------------------------
    * LAYER 12 — Adaptive offset fault detection.
    *
    * Evaluated once per minute on the raw PWM and UART paths.
    * Invalid, missing or strongly disagreeing channels inhibit recovery.
    * -------------------------------------------------------- */
+  watchdogTrace(WB_HEALTH);
   checkOffsetFault(pwmRawForHealth, lastUartPPM, t, h);
+  watchdogTrace(WB_PUBLISH);
   if (offsetRecoveryActive) diagState = "OFFSET_RECOVERY";
   else if (health.state >= CH_SUSPECT && diagState.startsWith("OK")) diagState = "OFFSET_SUSPECT";
   else if (sensorStuck && diagState.startsWith("OK")) diagState = "FLATLINE_SUSPECT";
-  finalMsg = userMsg + " [" + diagState + "]";
+  const bool envFresh=sensor_fresh(envHasReading,(uint32_t)millis(),envLastValidMs,ENV_FRESHNESS_MS);
+  finalMsg = co2Fresh ? userMsg + " [" + diagState + "]" : String("CO2 unavailable [CO2_STALE] [") + diagState + "]";
+  if(!envFresh) finalMsg += " [DHT_STALE]";
+  if(lastUartPPM < 0) finalMsg += " [UART_STALE]";
   /* V3 is already displayed and logged by the existing dashboards. Keep the
    * bounded summary independent of diagState and never include credentials. */
   char healthBrief[112];
@@ -2014,7 +2111,7 @@ void sendUptime()
 
   Blynk.virtualWrite(21, abcEnabled ? 1 : 0);
 
-  if (counterLoos > 5)
+  if (counterLoos > 5 || !co2Fresh || !envFresh || lastUartPPM < 0)
   {
     Blynk.virtualWrite(
         VirtualPinMSG,
@@ -2029,122 +2126,59 @@ void sendUptime()
     );
   }
 
-  /* ============================================================
-   * SERIAL DIAGNOSTICS
-   * Extended in v6.7 with new protection layer fields.
-   * ============================================================ */
+}
 
-  Serial.println();
-  Serial.println("===================================");
+static void updateTrends()
+{
+  updateArray();
 
-  Serial.print("FW   : ");
-  Serial.println(FIRMWARE_VERSION);
+  simpLinReg(timeArray, ppmArray, lrCoef, arrayLen);
 
-  Serial.print("TEMP : ");
-  Serial.println(smoothTemp);
+}
 
-  Serial.print("HUM  : ");
-  Serial.println(smoothHum);
+void sendUptime()
+{
+  serviceNetworkAndJournal();
 
-  Serial.print("RAW  : ");
-  Serial.println(ppm5);
-
-  Serial.print("SMTH : ");
-  Serial.println(smoothPPM);
-
-  Serial.print("LAST : ");
-  Serial.println(lastValidPPM);
-
-  Serial.print("DMIN : ");
-  Serial.println(dailyMinPPM);
-
-  Serial.print("ABC  : ");
-  Serial.println(abcRecoveryMode);
-
-  Serial.print("DIAG : ");
-  Serial.println(diagState);
-
-  /* [NEW v6.7] Extended diagnostic fields */
-
-  Serial.print("ALPH : ");           // current adaptive smoothing alpha
-  Serial.println(adaptiveAlpha, 2);
-
-  Serial.print("RLIM : ");           // current adaptive rate-of-change limit (ppm)
-  Serial.println(adaptiveRateLimit, 0);
-
-  Serial.print("MEDY : ");           // median buffer ready (1/0)
-  Serial.println(medianReady ? 1 : 0);
-
-  Serial.print("MEDN : ");           // last computed median value
-  Serial.println(lastComputedMedian);
-
-  Serial.print("MEDC : ");           // median consensus counter
-  Serial.println(medianConsensusCount);
-
-  Serial.print("STCK : ");           // stuck sensor counter / flag
-  Serial.print(stuckCounter);
-  Serial.print(" / ");
-  Serial.println(sensorStuck ? "STUCK" : "OK");
-
-  Serial.print("FLTC : ");           // consecutive faults / latched
-  Serial.print(consecutiveFaults);
-  Serial.print(" / ");
-  Serial.println(faultLatched ? "LATCHED" : "OK");
-
-  Serial.print("TFLT : ");           // total lifetime fault count
-  Serial.println(totalFaultCount);
-
-  Serial.print("TMRJ : ");           // total lifetime median-reject count
-  Serial.println(totalMedianRejectCount);
-
-  Serial.print("WDGT : ");           // watchdog: seconds since last valid reading
-  if (firstStepDone)
-  {
-    Serial.print((millis() - lastValidReadingTime) / 1000UL);
-    Serial.print("s / ");
-    Serial.print(WATCHDOG_TIMEOUT_MS / 1000UL);
-    Serial.println("s limit");
+  readEnvironment();
+  if (sensorWarmupInProgress()) return;
+  if(sensor_cold_warming(coldWarmupRequired,(uint32_t)millis(),coldWarmupStart)) {
+    if(envHasReading) { Blynk.virtualWrite(10,smoothTemp); Blynk.virtualWrite(11,smoothHum); }
+    Blynk.virtualWrite(13,"N/A");
+    Blynk.virtualWrite(21,abcEnabled ? 1 : 0);
+    const bool envOk=sensor_fresh(envHasReading,(uint32_t)millis(),envLastValidMs,ENV_FRESHNESS_MS);
+    Blynk.virtualWrite(VirtualPinMSG,envOk?"Sensor warming up [COLD_WARMUP]":"Sensor warming up [COLD_WARMUP] [DHT_STALE]");
+    watchdogTrace(WB_IDLE);
+    return;
   }
-  else
-  {
-    Serial.println("not started");
-  }
+  coldWarmupRequired=false;
 
-  Serial.print("RATE : ");           // rate-reject consecutive counter
-  Serial.println(rateRejectCounter);
+  watchdogTrace(WB_PWM);
+  long rawPPM = readCO2PWM();
+  const long pwmRawForHealth = rawPPM;
 
-  /* [NEW v6.8] UART cross-check and ABC state */
+  trackPWMQuality(rawPPM);
 
-  Serial.print("UART : ");           // last UART CO2 reading in ppm
-  if (lastUartPPM >= 0)
-  {
-    Serial.print(lastUartPPM);
-    Serial.print(" ppm  (delta vs PWM: ");
-    Serial.print(lastUartPPM - (long)smoothPPM);
-    Serial.println(")");
-  }
-  else
-  {
-    Serial.println("-1  (not wired or read failed this cycle)");
-  }
+  bool validMeasurement = acceptAndSmoothPWM(rawPPM);
+  co2Fresh = validMeasurement;
 
-  Serial.print("UABC : ");           // ABC enable state
-  Serial.println(abcEnabled ? "ON" : "OFF");
+  serviceReadingWatchdog(validMeasurement);
 
-  /* [NEW v6.13] Offset fault diagnostic fields */
+  updateTrends();
 
-  Serial.print("OFST : automatic detector enabled; ");
-  Serial.print(offsetResetCount);
-  Serial.print(" resets");
-  if (offsetRecoveryActive)
-    Serial.print(" [RECOVERING]");
-  Serial.println();
+  updateIndicatorsAndAirMessage();
 
-  Serial.println("===================================");
+  String finalMsg;
 
-  if (counterLoos < 10)
-    counterLoos++;
+  publishPrimaryMeasurements();
 
+  readAndPublishUart();
+
+  evaluateHealthAndPublishMessage(pwmRawForHealth, finalMsg);
+
+  printCycleDiagnostics();
+
+  watchdogTrace(WB_IDLE);
   // No scheduled reboot: normal uptime does not reset learned history.
 
 }
@@ -2165,7 +2199,10 @@ void setup()
   Serial.println(FIRMWARE_VERSION);
   const struct rst_info *resetInfo=ESP.getResetInfoPtr();
   bootResetReason=resetInfo && resetInfo->reason<=6?(uint8_t)resetInfo->reason:255;
+  coldWarmupRequired=sensor_cold_boot(bootResetReason);
+  coldWarmupStart=(uint32_t)millis();
   Serial.print("[BOOT] ESP reset reason: ");Serial.println(ESP.getResetReason());
+  watchdogTraceBoot();
   ch_init(&health);
   healthLoadRtc();
   restartJournalBegin();
@@ -2184,7 +2221,9 @@ void setup()
   Serial.print("  TX=GPIO");
   Serial.println(SW_UART_TX);
 
-  pinMode(pwmPin, INPUT);
+  // Bias the input high when the sensor is disconnected to avoid a floating interrupt source.
+  pinMode(pwmPin, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(pwmPin), onCO2PWMEdge, CHANGE);
 
   pinMode(ledPinG, OUTPUT);
   pinMode(ledPinO, OUTPUT);

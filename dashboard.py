@@ -1,5 +1,5 @@
 # Blynk CO2 Dashboard for Windows PC
-# v2.9 — Restart event journal, graph markers and connection-change logging.
+# v2.13 — Certificate-verified HTTPS for Blynk dashboard traffic.
 # v2.8 — Reset CO2 sensor + WiFi RSSI signal strength display in bottom bar (V14) + 
 #        add few more variables into secret.h + Fix to ABC button
 
@@ -160,7 +160,10 @@ from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 import matplotlib.ticker as mticker
 import numpy as np
-from restart_events import (RestartStore, parse_journal, event_description,
+from sensor_status import co2_unavailable
+from tls_config import parse_tls_config, safe_redirect
+from restart_events import (RestartStore, parse_journal, event_description, event_explanation, previous_observation,
+                            WatchdogTraceStore, parse_watchdog_trace, WATCHDOG_STAGES,
                             nearest_marker, plot_restart_markers,
                             infer_recorded_boots, combine_markers)
 
@@ -215,7 +218,9 @@ def load_port_server():
 
     return match.group(1)
 
-BLYNK_PORT = load_port_server()
+BLYNK_PORT = load_port_server()  # Retained for firmware/config compatibility; dashboard uses TLS.
+with open(SECRETS_PATH, "r", encoding="utf-8") as _tls_config_file:
+    BLYNK_TLS_HOST, BLYNK_TLS_PORT = parse_tls_config(_tls_config_file.read())
 
 # ============================================================
 # READ UPDATE_INTERVAL_MS FROM secrets.h
@@ -400,6 +405,8 @@ def log_txt(message):
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    # Blynk places the token in request paths; exceptions may contain a URL.
+    message = str(message).replace(AUTH_TOKEN, "[REDACTED]") if AUTH_TOKEN else str(message)
     line = f"[{ts}] {message}"
 
     print(line)
@@ -442,12 +449,20 @@ if not os.path.exists(CSV_LOG_FILE):
 # new TCP connection for every pin. The lock also prevents health checks,
 # control writes, and history downloads from colliding with the data poll.
 _blynk_session = requests.Session()
+_blynk_session.trust_env = False  # Do not send tokens through an ambient proxy.
 _blynk_http_lock = threading.Lock()
 
 
 def _blynk_get(url, timeout):
     with _blynk_http_lock:
-        return _blynk_session.get(url, timeout=timeout)
+        for _ in range(4):
+            response = _blynk_session.get(url, timeout=timeout, allow_redirects=False)
+            if response.status_code not in (301, 302, 303, 307, 308):
+                return response
+            location = response.headers.get("Location")
+            response.close()
+            url = safe_redirect(url, location, BLYNK_TLS_HOST, BLYNK_TLS_PORT)
+        raise requests.TooManyRedirects("Too many Blynk redirects")
 
 
 def read_virtual_pin(pin, timeout=DATA_HTTP_TIMEOUT_S, log_http=True):
@@ -459,7 +474,7 @@ def read_virtual_pin(pin, timeout=DATA_HTTP_TIMEOUT_S, log_http=True):
     """
 
     url = (
-        f"http://{BLYNK_SERVER}:{BLYNK_PORT}/"
+        f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/"
         f"{AUTH_TOKEN}/get/V{pin}"
     )
 
@@ -530,9 +545,9 @@ def check_connection_status():
     """
 
     urls = (
-        f"http://{BLYNK_SERVER}:{BLYNK_PORT}/"
+        f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/"
         f"{AUTH_TOKEN}/isHardwareConnected",
-        f"http://{BLYNK_SERVER}:{BLYNK_PORT}/external/api/"
+        f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/external/api/"
         f"isHardwareConnected?token={AUTH_TOKEN}",
     )
     server_reachable = False
@@ -565,7 +580,7 @@ def _read_telemetry_heartbeat():
     """
 
     url = (
-        f"http://{BLYNK_SERVER}:{BLYNK_PORT}/"
+        f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/"
         f"{AUTH_TOKEN}/get/V{V_TELEMETRY_HEARTBEAT}"
     )
     try:
@@ -599,7 +614,7 @@ def write_virtual_pin(pin, value):
     """
 
     url = (
-        f"http://{BLYNK_SERVER}:{BLYNK_PORT}/"
+        f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/"
         f"{AUTH_TOKEN}/update/V{pin}"
         f"?value={value}"
     )
@@ -831,7 +846,7 @@ def download_blynk_history():
         Returns raw text or None on failure.
         """
         url = (
-            f"http://{BLYNK_SERVER}:{BLYNK_PORT}/"
+            f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/"
             f"{AUTH_TOKEN}/data/V{pin}"
         )
         log_txt(f"Downloading history from: {url}")
@@ -1165,6 +1180,10 @@ restart_hover = None
 restart_hover_id = None
 restart_network_state = None
 try:
+    watchdog_trace_store = WatchdogTraceStore("watchdog_events.csv")
+except (OSError, csv.Error):
+    watchdog_trace_store = None
+try:
     restart_store = RestartStore(RESTART_EVENTS_FILE)
 except (OSError, csv.Error, UnicodeError) as exc:
     restart_store = None
@@ -1467,7 +1486,7 @@ def refresh_abc_state():
                 text=(
                     f"⚠  ABC re-enforcement pending "
                     f"({abc_user_preference.upper()}) — "
-                    f"waiting for board confirmation..."
+                    f"waiting for firmware report..."
                 ),
                 text_color="#ffd700"
             )
@@ -1476,7 +1495,7 @@ def refresh_abc_state():
         # Board state matches preference — show confirmation
         color = "#00cc44" if abc_state == "disabled" else "#94a3b8"
         label_click_info.configure(
-            text=f"✓  ABC is {abc_state.upper()} (matches preference)",
+            text=f"✓  Firmware reports ABC {abc_state.upper()} (preference matches; sensor unverified)",
             text_color=color
         )
 
@@ -1778,8 +1797,9 @@ def _fetch_worker():
 
         # Optional for older firmware: absence of V24 is not a sensor failure.
         result["restart_journal"] = read_virtual_pin(24, DATA_HTTP_TIMEOUT_S, False)
+        result["watchdog_trace"] = read_virtual_pin(25, DATA_HTTP_TIMEOUT_S, False)
         failed = [name for name, value in result.items()
-                  if name != "restart_journal" and value is None]
+                  if name not in ("restart_journal", "watchdog_trace") and value is None]
         if failed:
             elapsed = time.monotonic() - cycle_started
             log_txt(
@@ -2530,6 +2550,15 @@ def on_restart_hover(event):
         restart_hover.xy = (when, event.ydata)
         time_note = 'first observed; approximate' if item['code'] == 250 else 'device clock; approximate'
         text = f"{title}\n{when:%Y-%m-%d %H:%M:%S} ({time_note})\n{reason}"
+        stage = watchdog_trace_store.stages.get(item['id']) if watchdog_trace_store else None
+        if stage in WATCHDOG_STAGES:
+            text += "\nLast recorded operation: " + WATCHDOG_STAGES[stage] + "\nPossible location only; not proof of cause."
+        explanation = event_explanation(item)
+        if explanation:
+            text += "\n" + explanation
+        before = previous_observation(current_df, when)
+        if before:
+            text += "\n" + before
         if current_df is not None and not current_df.empty:
             delta = (current_df['timestamp'] - when).abs()
             idx = delta.idxmin()
@@ -2581,6 +2610,8 @@ def _process_result(result):
         msg      = result.get("msg")
         co2_uart = result.get("co2_uart")
         rssi     = result.get("rssi")   # [NEW v6.12] WiFi RSSI in dBm
+        co2_stale = co2_unavailable(msg) or not _device_connected
+        env_stale = not _device_connected or (isinstance(msg, str) and "[DHT_STALE]" in msg)
 
         # V24 is an optional bounded journal from firmware 6.17+. Cached pin
         # values are accepted only while fresh heartbeat confirms the device.
@@ -2592,6 +2623,15 @@ def _process_result(result):
                     when = (datetime.fromtimestamp(event['epoch']).strftime('%Y-%m-%d %H:%M:%S')
                             if event['epoch'] else 'unknown time; awaiting device clock')
                     log_txt(f"[RESTART] {title}: {reason}; time={when}; event={event['id']}")
+                    explanation = event_explanation(event)
+                    if explanation:
+                        log_txt("[RESTART] " + explanation.replace("\n", " "))
+                    before = previous_observation(current_df, datetime.fromtimestamp(event['epoch'])) if event['epoch'] else None
+                    if before:
+                        log_txt("[RESTART] " + before)
+                trace = parse_watchdog_trace(result.get("watchdog_trace"), journal)
+                if watchdog_trace_store and watchdog_trace_store.ingest(trace):
+                    log_txt(f"[WATCHDOG] event={trace[0]} last recorded operation={WATCHDOG_STAGES[trace[1]]}; possible location only")
                 network_state = (journal['boot_id'], journal['network_losses'], journal['resume'])
                 if network_state != restart_network_state:
                     log_txt(f"[DEVICE] boot={journal['boot_id']} network_losses={journal['network_losses']} checkpoint={journal['resume']}")
@@ -2600,10 +2640,10 @@ def _process_result(result):
                 log_txt(f"[RESTART] Event logging failed: {type(exc).__name__}")
 
         if temp is not None:
-            label_temp_value.configure(text=f"{float(temp):.1f} °C")
+            label_temp_value.configure(text=f"{float(temp):.1f} °C" + (" (stale)" if env_stale else ""))
 
         if hum is not None:
-            label_hum_value.configure(text=f"{float(hum):.1f} %")
+            label_hum_value.configure(text=f"{float(hum):.1f} %" + (" (stale)" if env_stale else ""))
 
         # ====================================================
         # WIFI SIGNAL STRENGTH UPDATE                [v6.12]
@@ -2674,8 +2714,8 @@ def _process_result(result):
         if co2 is not None:
             co2_ppm = round(float(co2), 1)
             label_co2_value.configure(
-                text=f"{co2_ppm} ppm",
-                text_color=co2_color(co2_ppm)
+                text=f"{co2_ppm} ppm (stale)" if co2_stale else f"{co2_ppm} ppm",
+                text_color="#94a3b8" if co2_stale else co2_color(co2_ppm)
             )
 
 # ====================================================
@@ -2697,7 +2737,11 @@ def _process_result(result):
 #
 # ====================================================
 
-            if co2_uart is not None:
+            if co2_stale:
+                label_co2_uart.configure(text="UART: not compared", text_color="gray")
+            elif isinstance(co2_uart, str) and co2_uart.strip().upper() == "N/A":
+                label_co2_uart.configure(text="UART: N/A", text_color="gray")
+            elif co2_uart is not None:
                 try:
                     co2_uart_ppm = round(float(co2_uart), 1)
                     diff         = co2_uart_ppm - co2_ppm
@@ -2768,9 +2812,9 @@ def _process_result(result):
 
             row = {
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "temperature": float(temp),
-                "humidity": float(hum),
-                "co2": float(co2),
+                "temperature": None if env_stale else float(temp),
+                "humidity": None if env_stale else float(hum),
+                "co2": None if co2_stale else float(co2),
                 "message": msg
             }
 
@@ -2884,7 +2928,7 @@ def _process_result(result):
 #
 # ====================================================
 
-                if len(df) > 0:
+                if df["co2"].notna().any():
                     co2_min = df["co2"].min()
                     co2_max = df["co2"].max()
                     ts_min  = df.loc[df["co2"].idxmin(), "timestamp"]
@@ -3011,10 +3055,10 @@ def _process_result(result):
 # ============================================================
 
 log_txt("================================================")
-log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.9")
+log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.13")
 log_txt("================================================")
 
-log_txt(f"BLYNK SERVER: {BLYNK_SERVER}:{BLYNK_PORT}")
+log_txt(f"BLYNK TLS SERVER: {BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}")
 log_txt("Testing initial connectivity...")
 
 try:

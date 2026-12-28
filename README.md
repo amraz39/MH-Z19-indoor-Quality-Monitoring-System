@@ -1,12 +1,25 @@
 ## Autonomous CO2 health monitor (current firmware)
 
-The device evaluates raw MH-Z19 UART and PWM once per minute using the fixed-size `co2_health.h` module. No additional Arduino library or manual ventilation indication is required. Firmware 6.17.0 publishes restart diagnostics on V24 for the updated Windows dashboard; the detector itself does not depend on V24. PWM and UART are two outputs from the same sensor; their agreement verifies communication paths, not the true CO2 level. The existing display and Blynk virtual pins remain in use.
+Firmware **6.20.0** captures MH-Z19 PWM edges in the background without blocking the Blynk loop; the ESP8266 input pull-up gives the pin a defined level if disconnected. It retains the existing median/rate filters and adaptive health detector. Cold power-on, external-reset, deep-sleep and unknown boots use a conservative three-minute CO2 warm-up; temperature, humidity, connectivity and heartbeat continue. Hardware/software watchdog boots retain the existing recent-checkpoint restore path. Sensor-only resets retain the existing warm-up and now continue publishing temperature, humidity and the firmware-reported ABC state. Cold startup also continues those readings and the heartbeat.
+
+During warm-up or invalid CO2 acquisition, V12 is not refreshed and V3 reports `[COLD_WARMUP]`, `[OFFSET_RECOVERY]` or `[CO2_STALE]`; a server may still retain the previous V12 value. An invalid UART read publishes `N/A` on V13 and `[UART_STALE]`; invalid/stale DHT readings are indicated by `[DHT_STALE]`. Updated dashboards mark retained values and avoid treating stale CO2 as a live graph sample. ABC on V21 is the firmware's reported/commanded state, not independent sensor verification. The inactive legacy ABC-disturbance detector was removed; the 20–28-hour widened rate limit is now applied only while firmware assumes ABC is enabled. No automatic calibration or new high-CO2 reset rule was added.
+
+The active sketch requires `pwm_capture.h` and `sensor_freshness.h` in addition to its existing headers. `backup/SensorValue6-refactor.ino` contains the function-only reference. For PWM or warm-up issues, observe raw UART/PWM and the V3 status after uploading; host simulations cannot establish real sensor timing.
+
+
+Firmware 6.19.0 reorganizes the sensor cycle into named helpers while retaining the existing processing order, thresholds, watchdog rules, and Blynk pins.
+
+The device evaluates raw MH-Z19 UART and PWM once per minute using the fixed-size `co2_health.h` module. No additional Arduino library or manual ventilation indication is required. Firmware 6.18.0 publishes watchdog operation breadcrumbs on V25 and restart diagnostics on V24 for the updated Windows dashboard; the detector itself does not depend on V24. PWM and UART are two outputs from the same sensor; their agreement verifies communication paths, not the true CO2 level. The existing display and Blynk virtual pins remain in use.
 
 Firmware 6.16.0 adds a **lower-concentration advisory**, separate from automatic recovery. When the latest five valid one-minute UART samples average 1,000 to below 1,500 ppm, it observes the past 30 minutes. If the range and trend remain small for another 30 minutes, it reports `A:SUSPECT`. It can notice small oscillations and does not require an initial jump. This is a conservative observation threshold, not a diagnosis: a genuine, stable indoor concentration can produce the same advisory. The advisory never resets the sensor, changes readings or advances the existing high-tier reset. A reading below 970 ppm clears tracking; invalid/missing or strongly disagreeing UART/PWM data clears it immediately. Monitoring begins at 1,000 ppm, so stable 450, 600 and 750 ppm readings do not trigger it. A clear continuing rise or fall interrupts the quiet period. Temperature and absolute humidity changes in either direction are optional context only; neither proves a window is open or closed.
 
 A high CO2 value alone never triggers a reset. Automatic offset suspicion and recovery require the most recent five one-minute UART samples to average at least 1,500 ppm; values below this floor cannot initiate or trigger this recovery. The detector first learns the short-term variation, then watches for an upward step of at least 250 ppm over approximately 15 minutes. A candidate must remain at least 200 ppm above its pre-step baseline, and its recent 30-minute range and trend must remain small. Normally it requires 120 minutes since the step and 90 minutes of sustained low movement. A significant change in temperature or calculated absolute humidity in either direction provides optional supporting context and reduces those minimums to 90 and 60 minutes respectively. These thresholds are initial settings in `co2_health.h`, not verified fault probabilities. A substantial fall, ongoing rise, invalid/missing or strongly disagreeing UART/PWM data inhibits recovery; a data gap clears the candidate. The floor applies to automatic CO2-sensor soft resets only; manual sensor reset, the existing ESP8266 watchdog and the nightly restart are separate.
 
 After sufficient evidence the ESP8266 sends one MH-Z19 soft-reset command. Automatic recovery requires a valid NTP time and writable RTC memory. The firmware stores the last soft-reset time in RTC user words 112-115 and enforces 12 hours between automatic attempts, including across software restarts. A full power loss can erase RTC memory. Manual V22 reset remains available and also starts the cooldown when time is available. The routine 02:01 ESP8266 reboot was removed in firmware 6.17.0. A network disconnect alone does not request a reboot. If no reading is accepted for five minutes, including after the startup grace period, a guarded ESP8266 recovery restart can be requested once; further such restarts stay blocked until 30 minutes of continuously accepted readings and successful RTC guard storage. A failed RTC guard or event-journal write inhibits the requested restart. A physical power cycle, external reset, chip crash or hardware watchdog can still restart the device independently.
+
+The Windows dashboard explains whether an event is a hardware watchdog, the firmware's five-minute recovery, or a CO2 sensor reset command. For a hardware watchdog it cannot identify the stalled function: the ESP8266 records the reset category, not the underlying cause. The hover and engineering log show the last locally logged reading within 30 seconds before a timestamped event when available; Blynk telemetry may have been cached, and the device timestamp is approximate. Hardware watchdog resets are separate from the CO2 health detector.
+
+Firmware 6.18 adds a small, separately checked RTC breadcrumb in three formerly unused bytes of the CO2 checkpoint. It records selected operations, not the exact faulting instruction. It does not write flash and does not change the 180 samples. On hardware/software watchdog boots, V25 publishes `WD1,<boot-event-id>,<stage>`; zero means unavailable. The dashboard accepts a stage only when it matches the fresh V24 boot event and logs it in the ignored local `watchdog_events.csv`. A loss of RTC power, reset during an RTC write, or untraced operation can make it unavailable or misleading. ESP8266 serial prints the maximum measured RTC breadcrumb transition time once per minute; actual performance must be measured on the device. V25 must be reserved for this diagnostic.
 
 ### Learning across an ESP8266 restart
 
@@ -250,7 +263,7 @@ char server[] = "192.168.xxx.xxx";
 
 # Android Dashboard
 
-The native Android dashboard connects to the same local Blynk server as the Windows dashboard. The current development APK targets Android 17 and supports Android 8 (API 26) and newer. It is a test build, not a Google Play release; compatibility and layout should be checked on the actual phone or tablet.
+The native Android dashboard connects securely to the same Blynk server as the Windows dashboard. The current development APK targets Android 17 and supports Android 8 (API 26) and newer. It is a test build, not a Google Play release; compatibility and layout should be checked on the actual phone or tablet.
 
 <p align="center">
   <img src="Android_app_screenshot.jpg" alt="Android dashboard showing temperature, humidity, CO2 and history graph" width="320"/>
@@ -268,17 +281,17 @@ History is available only if the local Blynk server has recorded it. In this set
 
 ## Install or update
 
-1. Copy the [current Android test APK](APK/MH-Z19-Dashboard-test-0.2.2.apk) to the phone or tablet and open it to install. Android may ask for permission to install apps from the chosen source or show a warning for a development-signed APK.
+1. Copy the [current Android test APK](APK/MH-Z19-Dashboard-0.4.0.apk) to the phone or tablet and open it to install. Android may ask for permission to install apps from the chosen source or show a warning for a development-signed APK.
 2. To update an existing installation, install the new APK over it without uninstalling. Updates require the same application ID and signing key. Existing imported settings should remain. A fresh install also works, but requires configuration import again.
-3. Connect the phone to the same local network as the Blynk server. On Android 17, allow the app's local-network permission when prompted. If it was denied, use **Network permission** or the app's system settings.
+3. Ensure the configured TLS hostname is reachable on the phone. On Android 17, allow the app's local-network permission when prompted. If it was denied, use **Network permission** or the app's system settings.
 
 ## Import `secrets.h`
 
-1. Prepare a separate `secrets.h` using the example in the [secrets.h section](#secretsh). Set `BLYNK_AUTH`, `BLYNK_SERVER`, `BLYNK_PORT` and `UPDATE_INTERVAL_MS` for the local server. The app does not import the ESP8266 Wi-Fi credentials.
+1. Prepare a separate `secrets.h` using the example in the [secrets.h section](#secretsh). Set `BLYNK_AUTH`, `BLYNK_SERVER`, `BLYNK_PORT`, `BLYNK_TLS_HOST`, `BLYNK_TLS_PORT` and `UPDATE_INTERVAL_MS`. `BLYNK_TLS_HOST` must match the trusted server certificate; its DNS name must be reachable on the phone. The app does not import the ESP8266 Wi-Fi credentials.
 2. Transfer the file to the phone securely. Open the dashboard, tap **Import secrets.h**, and choose the file in Android's file picker.
-3. The app stores the imported settings in its private storage and remembers them after it closes. Uninstalling the app or clearing its storage removes them; import the file again after a fresh installation. Re-import it after changing the Blynk token or server settings.
+3. After upgrading from a pre-TLS version, import the updated file once to add the TLS hostname. The app stores the imported settings in its private storage and remembers them after it closes. Uninstalling the app or clearing its storage removes them; import the file again after a fresh installation. Re-import it after changing the Blynk token or server settings.
 
-> Keep `secrets.h` and authentication tokens out of Git and other public locations. The local Blynk connection uses HTTP, so use a trusted network; for access away from home, use a VPN rather than exposing the Blynk HTTP port directly to the internet.
+> Keep `secrets.h` and authentication tokens out of Git and other public locations. Windows dashboard 2.13 and Android 0.4.0 use certificate-verified HTTPS and have no HTTP fallback. The ESP8266 and the legacy Blynk phone app retain their existing connections.
 
 ---
 
@@ -440,7 +453,9 @@ Example:
 #define WIFI_PASS    "YourPassword"
 #define BLYNK_AUTH   "YourAuthToken"
 #define BLYNK_SERVER "xxx.xxx.xxx.xxx"
-#define BLYNK_PORT   "808x"
+#define BLYNK_PORT   "8084"
+#define BLYNK_TLS_HOST "your-certificate-hostname.example"
+#define BLYNK_TLS_PORT "9443"
 #define UPDATE_INTERVAL_MS "5000"
 ```
 
@@ -496,7 +511,7 @@ timestamp,temperature,humidity,co2,message
 Example:
 
 ```text
-[2026-05-26 17:29:04] HTTP GET http://192.168.3.9:8084/...
+[example timestamp] HTTPS request: status 200
 [2026-05-26 17:29:04] PIN V12 RAW RESPONSE: ["810.000"]
 [2026-05-26 17:29:04] Graph updated for 24h range
 ```

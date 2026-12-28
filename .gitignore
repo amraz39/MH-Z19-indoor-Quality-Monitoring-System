@@ -8,10 +8,6 @@ backup/
 venv/
 .venv/
 *.h
-!co2_health.h
-!co2_checkpoint.h
-!restart_journal.h
-!watchdog_policy.h
 *.OLD
 *.ico
 build/
@@ -27,5 +23,31 @@ HOW_TO_*.txt
 /restart_events.csv.tmp
 *.exe
 *test*.*
-*.h
 
+
+# Local watchdog event diagnostics
+/watchdog_events.csv
+
+# Source headers and checked-in regression tests (keep credentials ignored).
+!co2_health.h
+!co2_checkpoint.h
+!restart_journal.h
+!watchdog_policy.h
+!watchdog_breadcrumb.h
+!tests/test_co2_health.c
+!tests/test_checkpoint.c
+!tests/test_watchdog_policy.c
+!tests/test_restart_events.py
+
+# Firmware sensor capture and freshness sources/tests
+!pwm_capture.h
+!sensor_freshness.h
+!tests/test_pwm_capture.c
+!tests/test_sensor_freshness.c
+!tests/test_sensor_status.py
+
+# TLS regression tests
+!tests/test_tls_config.py
+
+# Local sensor measurements; do not publish
+/co2_log.csv
