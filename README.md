@@ -261,6 +261,14 @@ char server[] = "192.168.xxx.xxx";
 
 ---
 
+## Windows graph: local and server history
+
+Dashboard 2.16 downloads available Blynk V12 history in a background thread when the app opens and whenever the selected 1, 3, 24, 48 or 168-hour range changes. The existing **Download Server History** button still exports server history. No periodic history downloads occur.
+
+Use the mouse wheel over the graph to zoom around the pointer; double-click the graph or select a different history range to reset zoom. The inspected view remains in place during live updates.
+
+The graph retains local readings as **CO2 real-time [ppm]** (cyan), fills local gaps with actual Blynk **CO2 server saved [ppm]** (purple), and marks periods with no usable reading as **CO2 missing** (amber bands). Server points are approximately minute averages, not interpolated measurements. If any valid real-time sample exists in a server minute, that minute’s server point is omitted so the sources do not overlap. Historical temperature and humidity are not invented. Local log entries are never overwritten by the automatic fill; downloaded graph history remains in memory and slides out of the selected time window as it ages. Sensor warm-up and explicitly stale status are excluded where status history is available. If the server is unreachable, the graph uses local readings and shows missing intervals.
+
 # Android Dashboard
 
 The native Android dashboard connects securely to the same Blynk server as the Windows dashboard. The current development APK targets Android 17 and supports Android 8 (API 26) and newer. It is a test build, not a Google Play release; compatibility and layout should be checked on the actual phone or tablet.

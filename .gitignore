@@ -51,3 +51,7 @@ HOW_TO_*.txt
 
 # Local sensor measurements; do not publish
 /co2_log.csv
+
+# Graph history integration tests
+!tests/test_server_history.py
+!tests/test_dashboard_graph.py

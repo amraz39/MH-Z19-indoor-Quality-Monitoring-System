@@ -1,5 +1,5 @@
 # Blynk CO2 Dashboard for Windows PC
-# v2.13 — Certificate-verified HTTPS for Blynk dashboard traffic.
+# v2.16 — Zoom the graph with the mouse wheel.
 # v2.8 — Reset CO2 sensor + WiFi RSSI signal strength display in bottom bar (V14) + 
 #        add few more variables into secret.h + Fix to ABC button
 
@@ -160,6 +160,7 @@ from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 import matplotlib.ticker as mticker
 import numpy as np
+from server_history import (fetch_history_pin, fetch_server_history, merge_history, plot_history, HistoryRefresh)
 from sensor_status import co2_unavailable
 from tls_config import parse_tls_config, safe_redirect
 from restart_events import (RestartStore, parse_journal, event_description, event_explanation, previous_observation,
@@ -825,8 +826,6 @@ def download_blynk_history():
     humidity exports are not annotated (not relevant to those sensors).
     """
 
-    import gzip
-
     # ====================================================
     # MESSAGE MATCH TOLERANCE
     # ====================================================
@@ -841,33 +840,13 @@ def download_blynk_history():
     MSG_MATCH_TOLERANCE_S = 30
 
     def _fetch_raw(pin):
-        """
-        Download and decompress history for a single pin.
-        Returns raw text or None on failure.
-        """
-        url = (
-            f"https://{BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}/"
-            f"{AUTH_TOKEN}/data/V{pin}"
-        )
-        log_txt(f"Downloading history from: {url}")
+        """Use the same secure history reader as the graph's gap fill."""
         try:
-            response = _blynk_get(url, 30)
-            log_txt(f"HTTP STATUS V{pin}: {response.status_code}")
-            if response.status_code != 200:
-                log_txt(f"Failed to download V{pin}")
-                return None
-            try:
-                text = gzip.decompress(
-                    response.content
-                ).decode("utf-8", errors="ignore")
-                log_txt(f"V{pin} decompressed using gzip")
-            except Exception:
-                text = response.text
-                log_txt(f"V{pin} was plain text")
-            log_txt(f"FIRST 500 CHARS:\n{text[:500]}")
+            text = fetch_history_pin(BLYNK_TLS_HOST, BLYNK_TLS_PORT, AUTH_TOKEN, pin, optional=True)
+            log_txt(f"History V{pin}: {'received' if text is not None else 'not available'}")
             return text
-        except Exception as e:
-            log_txt(f"V{pin} download error: {e}")
+        except Exception as exc:
+            log_txt(f"History V{pin} unavailable: {type(exc).__name__}")
             return None
 
     try:
@@ -1175,6 +1154,9 @@ def download_blynk_history():
 # ============================================================
 
 current_df = None
+current_local_df = None
+server_history_df = pd.DataFrame(columns=['timestamp', 'co2'])
+server_history_refresh = HistoryRefresh()
 restart_markers = []
 restart_hover = None
 restart_hover_id = None
@@ -1925,6 +1907,8 @@ def _poll_queue():
                     log_txt(f"PROCESS RESULT ERROR: {e}")
             elif kind == "status":
                 _apply_connection_status(result)
+            elif kind == "server_history":
+                _apply_server_history(result)
     except queue.Empty:
         pass
 
@@ -2124,17 +2108,24 @@ canvas.get_tk_widget().pack(fill="both", expand=True, padx=16, pady=(4, 4))
 
 label_click_info = ctk.CTkLabel(
     app,
-    text="Click any point on the graph to inspect sensor values",
+    text="Click a point for details | Mouse wheel: zoom | Double-click: reset zoom",
     font=("Segoe UI", 13),
     text_color="#475569"
 )
 label_click_info.pack(pady=(2, 4))
+
+label_history_sync = ctk.CTkLabel(
+    app, text="Server history: waiting to load", font=("Segoe UI", 11),
+    text_color="#94a3b8"
+)
+label_history_sync.pack(pady=(0, 3))
 
 # ============================================================
 # HISTORY SELECTION
 # ============================================================
 
 history_var = ctk.StringVar(value="24")
+graph_zoom = None  # Retain the inspected view during live graph redraws.
 
 # ============================================================
 # WIFI SIGNAL HELPER
@@ -2500,7 +2491,14 @@ def on_graph_click(event):
     Find the nearest logged data point and display its values.
     """
 
-    global current_df
+    global current_df, graph_zoom
+
+    if event.inaxes == ax and event.dblclick:
+        graph_zoom = None
+        redraw_history_graph()
+        return
+    if event.button != 1:
+        return
 
     # Ignore clicks outside the axes area
     if event.xdata is None or current_df is None or len(current_df) == 0:
@@ -2509,25 +2507,52 @@ def on_graph_click(event):
     # Convert matplotlib float timestamp to datetime
     click_dt = mdates.num2date(event.xdata).replace(tzinfo=None)
 
-    # Find the row whose timestamp is closest to the click
-    deltas = (current_df["timestamp"] - click_dt).abs()
-    nearest_idx = deltas.idxmin()
-    row = current_df.loc[nearest_idx]
-
-    ts   = row["timestamp"].strftime("%H:%M:%S")
-    temp = f"{row['temperature']:.1f}"
-    hum  = f"{row['humidity']:.1f}"
-    co2  = round(float(row["co2"]), 1)
-
-    label_click_info.configure(
-        text=f"🕐 {ts}    |    🌡 {temp} °C    |    💧 {hum} %    |    CO2: {co2} ppm",
-        text_color=co2_color(co2)
-    )
-
-    log_txt(f"GRAPH CLICK: ts={ts} temp={temp} hum={hum} co2={co2}")
+    # Ignore explicitly missing entries; never invent values for gaps.
+    candidates = current_df[current_df["co2"].notna()]
+    if candidates.empty:
+        return
+    deltas = (candidates["timestamp"] - click_dt).abs()
+    row = candidates.loc[deltas.idxmin()]
+    ts = row["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
+    co2 = round(float(row["co2"]), 1)
+    source = row.get("source", "real-time")
+    if source == "server":
+        text = f"🕐 {ts}  |  CO2 server saved: {co2} ppm (minute average)  |  Temperature/humidity unavailable"
+    else:
+        temp = f"{float(row['temperature']):.1f}" if pd.notna(row.get('temperature')) else "—"
+        hum = f"{float(row['humidity']):.1f}" if pd.notna(row.get('humidity')) else "—"
+        text = f"🕐 {ts}  |  🌡 {temp} °C  |  💧 {hum} %  |  CO2 real-time: {co2} ppm"
+    label_click_info.configure(text=text, text_color=co2_color(co2))
+    log_txt(f"GRAPH CLICK: ts={ts} source={source} co2={co2}")
 
 
 canvas.mpl_connect("button_press_event", on_graph_click)
+
+
+def on_graph_scroll(event):
+    """Zoom around the cursor; retain view until reset or range change."""
+    global graph_zoom
+    if event.inaxes != ax or event.xdata is None or event.ydata is None:
+        return
+    if event.button not in ('up', 'down'):
+        return
+    scale = 1 / 1.5 if event.button == 'up' else 1.5
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    if event.button == 'up' and (x1 - x0) * scale < 1 / 86400:
+        return
+    xlim = (event.xdata + (x0 - event.xdata) * scale,
+            event.xdata + (x1 - event.xdata) * scale)
+    ylim = (event.ydata + (y0 - event.ydata) * scale,
+            event.ydata + (y1 - event.ydata) * scale)
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
+    ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=6))
+    graph_zoom = (xlim, ylim)
+    canvas.draw_idle()
+
+
+canvas.mpl_connect("scroll_event", on_graph_scroll)
 
 
 def on_restart_hover(event):
@@ -2560,16 +2585,19 @@ def on_restart_hover(event):
         if before:
             text += "\n" + before
         if current_df is not None and not current_df.empty:
-            delta = (current_df['timestamp'] - when).abs()
-            idx = delta.idxmin()
-            if delta.loc[idx] <= timedelta(seconds=30):
-                row = current_df.loc[idx]
-                try:
-                    value = float(row['co2'])
-                    if np.isfinite(value):
-                        text += f"\nNearest recorded CO2: {value:.1f} ppm at {row['timestamp']:%H:%M:%S}"
-                except (ValueError, TypeError, KeyError):
-                    pass
+            candidates = current_df[current_df['co2'].notna()]
+            if not candidates.empty:
+                delta = (candidates['timestamp'] - when).abs()
+                idx = delta.idxmin()
+                if delta.loc[idx] <= timedelta(seconds=30):
+                    row = candidates.loc[idx]
+                    try:
+                        value = float(row['co2'])
+                        if np.isfinite(value):
+                            origin = 'server saved' if row.get('source') == 'server' else 'real-time'
+                            text += f"\nNearest recorded CO2: {value:.1f} ppm at {row['timestamp']:%H:%M:%S} ({origin})"
+                    except (ValueError, TypeError, KeyError):
+                        pass
         restart_hover.set_text(text)
         restart_hover.set_visible(True)
     else:
@@ -2591,6 +2619,251 @@ canvas.mpl_connect("motion_notify_event", on_restart_hover)
 # read_virtual_pin() itself.
 #
 # ============================================================
+
+def request_server_history(*_):
+    """Fetch only on startup and range changes, without blocking live polls."""
+    if not server_history_refresh.request():
+        return
+    label_history_sync.configure(text="Server history: loading…", text_color="#94a3b8")
+
+    def worker():
+        try:
+            frame, status_available = fetch_server_history(BLYNK_TLS_HOST, BLYNK_TLS_PORT, AUTH_TOKEN)
+            _result_queue.put(("server_history", (frame, status_available, None)))
+        except Exception as exc:
+            _result_queue.put(("server_history", (None, False, type(exc).__name__)))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _apply_server_history(result):
+    """Apply fetched data on the UI thread; retain prior data after failures."""
+    global server_history_df
+    frame, status_available, error = result
+    if error is None:
+        server_history_df = frame
+        detail = "" if status_available else " (sensor-status history unavailable)"
+        label_history_sync.configure(text=f"Server history: {len(frame)} samples loaded{detail}", text_color="#94a3b8")
+        log_txt(f"Server history loaded: {len(frame)} CO2 samples; status history available={status_available}")
+    else:
+        suffix = "; retaining previous server data" if not server_history_df.empty else "; local data only"
+        label_history_sync.configure(text="Server history unavailable" + suffix, text_color="#f59e0b")
+        log_txt(f"Server history unavailable: {error}")
+    rerun = server_history_refresh.completed()
+    redraw_history_graph()
+    if rerun:
+        request_server_history()
+
+
+def on_history_range_changed(*_):
+    global graph_zoom
+    graph_zoom = None
+    redraw_history_graph()
+    request_server_history()
+
+
+def redraw_history_graph():
+    """Redraw local and server-saved data without adding a measurement."""
+    global current_df, current_local_df, restart_markers, restart_hover, restart_hover_id
+    try:
+        local_df = pd.read_csv(CSV_LOG_FILE)
+        local_df["timestamp"] = pd.to_datetime(local_df["timestamp"], errors="coerce")
+        hours = int(history_var.get())
+        now = datetime.now()
+        cutoff = now - timedelta(hours=hours)
+        current_local_df = local_df[(local_df["timestamp"] >= cutoff) & (local_df["timestamp"] <= now)].copy()
+        df = merge_history(local_df, server_history_df, cutoff, now)
+        # Preserve local-only observations for restart inference and debugging.
+        current_df = df.copy()
+
+
+        ax.clear()
+
+# ====================================================
+# REAPPLY DARK THEME AFTER CLEAR
+# ====================================================
+#
+# matplotlib clear() resets all visual properties back
+# to defaults (black text on white/grey background).
+# All dark theme settings must be explicitly reapplied
+# every time ax.clear() is called.
+#
+# ====================================================
+
+        figure.patch.set_facecolor("#090d16")
+        ax.set_facecolor("#0f1623")
+
+        ax.tick_params(colors="#94a3b8")
+
+        ax.xaxis.label.set_color("#94a3b8")
+        ax.yaxis.label.set_color("#94a3b8")
+        ax.title.set_color("#f1f5f9")
+
+        for spine in ax.spines.values():
+            spine.set_color("#1a2332")
+
+# ====================================================
+# PLOT CO2 DATA
+# ====================================================
+#
+# Draw CO2 measurements as a line with circle markers.
+# Markers make individual data points clearly visible,
+# especially useful for sparse early-session datasets.
+#
+# ====================================================
+
+        plot_history(ax, df, cutoff, now)
+
+# ====================================================
+# 1000 PPM THRESHOLD REFERENCE LINE
+# ====================================================
+#
+# A dashed red horizontal line at 1000 ppm marks the
+# standard indoor air quality "ventilate now" level.
+# Drawn across the full visible x range so it does
+# not affect axis auto-scaling.
+#
+# ====================================================
+
+        ax.axhline(
+            y=CO2_MODERATE,
+            color="#ff4444",
+            linewidth=1.2,
+            linestyle="--",
+            label=f"{CO2_MODERATE} ppm threshold"
+        )
+
+# ====================================================
+# MIN / MAX ANNOTATION FOR VISIBLE WINDOW
+# ====================================================
+#
+# Annotates the minimum and maximum CO2 values within
+# the current graph window so engineering limits are
+# immediately readable without inspecting the CSV.
+#
+# ====================================================
+
+        if df["co2"].notna().any():
+            co2_min = df["co2"].min()
+            co2_max = df["co2"].max()
+            ts_min  = df.loc[df["co2"].idxmin(), "timestamp"]
+            ts_max  = df.loc[df["co2"].idxmax(), "timestamp"]
+
+            ax.annotate(
+                f"MIN {int(co2_min)} ppm",
+                xy=(ts_min, co2_min),
+                xytext=(10, 12),
+                textcoords="offset points",
+                color="#00ff99",
+                fontsize=10,
+                fontweight="bold",
+                arrowprops=dict(
+                    arrowstyle="->",
+                    color="#00ff99",
+                    lw=1.2
+                )
+            )
+
+            ax.annotate(
+                f"MAX {int(co2_max)} ppm",
+                xy=(ts_max, co2_max),
+                xytext=(10, -18),
+                textcoords="offset points",
+                color="#ff6666",
+                fontsize=10,
+                fontweight="bold",
+                arrowprops=dict(
+                    arrowstyle="->",
+                    color="#ff6666",
+                    lw=1.2
+                )
+            )
+
+        # Each journal event has a stable ID. A planned restart and
+        # its later confirmation update one event, not two lines.
+        journal_markers = restart_store.visible(cutoff, datetime.now()) if restart_store else []
+        restart_markers = combine_markers(journal_markers, infer_recorded_boots(current_local_df))
+        plot_restart_markers(ax, restart_markers)
+        restart_hover_id = None
+        restart_hover = ax.annotate('', xy=(0, 0), xytext=(12, 12),
+            textcoords='offset points', color='#f1f5f9', fontsize=9,
+            bbox=dict(boxstyle='round,pad=0.4', fc='#202c3e', ec='#94a3b8'),
+            arrowprops=dict(arrowstyle='->', color='#94a3b8'), zorder=10)
+        restart_hover.set_visible(False)
+
+        ax.legend(
+            facecolor="#0f1623",
+            edgecolor="#1a2332",
+            labelcolor="#94a3b8"
+        )
+
+        ax.set_title(f"CO2 History ({hours}h)", fontsize=15, fontweight="bold")
+        ax.set_ylabel("ppm", fontsize=12, fontweight="bold")
+        ax.set_xlabel("Time", fontsize=12, fontweight="bold")
+        ax.tick_params(axis="both", labelsize=10)
+        ax.grid(True, color="#1a2332", linestyle="--", linewidth=0.6)
+
+# ====================================================
+# FORCE EXACTLY 6 EVENLY-SPACED TIME TICKS ON X AXIS
+# ====================================================
+#
+# AutoDateLocator treats minticks as a hint and can
+# still produce fewer ticks for short time ranges.
+# Instead, manually compute 6 evenly-spaced positions
+# from the actual plotted x-axis limits — this is
+# guaranteed regardless of session length or history
+# window selected.
+#
+# ====================================================
+
+        if graph_zoom is not None:
+            ax.set_xlim(graph_zoom[0])
+            ax.set_ylim(graph_zoom[1])
+
+        x_min, x_max = ax.get_xlim()
+        tick_positions = np.linspace(x_min, x_max, 6)
+        ax.set_xticks(tick_positions)
+
+# ====================================================
+# SMART RANGE-AWARE TICK LABEL FORMATTER
+# ====================================================
+#
+# Chooses label format based on the visible time span:
+#
+#   same day          ->  HH:MM
+#   multi-day,        ->  dd HH:MM
+#     same month
+#   multi-month       ->  dd/mm HH:MM
+#
+# This avoids the "2026" year-only labels produced
+# when AutoDateFormatter loses locator scale context.
+#
+# ====================================================
+
+        t_start = mdates.num2date(x_min)
+        t_end   = mdates.num2date(x_max)
+
+        if t_start.date() == t_end.date():
+            fmt = "%H:%M"
+        elif t_start.month == t_end.month:
+            fmt = "%d %H:%M"
+        else:
+            fmt = "%d/%m %H:%M"
+
+        ax.xaxis.set_major_formatter(
+            mticker.FuncFormatter(
+                lambda x, _: mdates.num2date(x).strftime(fmt)
+            )
+        )
+
+        figure.autofmt_xdate(rotation=30)
+
+        canvas.draw()
+
+        log_txt(f"Graph updated for {hours}h range")
+
+    except Exception as e:
+        log_txt(f"GRAPH ERROR: {e}")
 
 def _process_result(result):
     """
@@ -2626,7 +2899,7 @@ def _process_result(result):
                     explanation = event_explanation(event)
                     if explanation:
                         log_txt("[RESTART] " + explanation.replace("\n", " "))
-                    before = previous_observation(current_df, datetime.fromtimestamp(event['epoch'])) if event['epoch'] else None
+                    before = previous_observation(current_local_df, datetime.fromtimestamp(event['epoch'])) if event['epoch'] else None
                     if before:
                         log_txt("[RESTART] " + before)
                 trace = parse_watchdog_trace(result.get("watchdog_trace"), journal)
@@ -2838,213 +3111,7 @@ def _process_result(result):
         # UPDATE GRAPH
         # ====================================================
 
-        try:
-            df = pd.read_csv(CSV_LOG_FILE)
-
-            if len(df) > 0:
-
-                df["timestamp"] = pd.to_datetime(df["timestamp"])
-
-                hours = int(history_var.get())
-
-                cutoff = datetime.now() - timedelta(hours=hours)
-
-                df = df[df["timestamp"] >= cutoff]
-
-                # Keep a reference so on_graph_click() can look up values
-                current_df = df.copy()
-
-                ax.clear()
-
-# ====================================================
-# REAPPLY DARK THEME AFTER CLEAR
-# ====================================================
-#
-# matplotlib clear() resets all visual properties back
-# to defaults (black text on white/grey background).
-# All dark theme settings must be explicitly reapplied
-# every time ax.clear() is called.
-#
-# ====================================================
-
-                figure.patch.set_facecolor("#090d16")
-                ax.set_facecolor("#0f1623")
-
-                ax.tick_params(colors="#94a3b8")
-
-                ax.xaxis.label.set_color("#94a3b8")
-                ax.yaxis.label.set_color("#94a3b8")
-                ax.title.set_color("#f1f5f9")
-
-                for spine in ax.spines.values():
-                    spine.set_color("#1a2332")
-
-# ====================================================
-# PLOT CO2 DATA
-# ====================================================
-#
-# Draw CO2 measurements as a line with circle markers.
-# Markers make individual data points clearly visible,
-# especially useful for sparse early-session datasets.
-#
-# ====================================================
-
-                ax.plot(
-                    df["timestamp"],
-                    df["co2"],
-                    color="#00bfff",
-                    linewidth=1.5,
-                    marker="o",
-                    markersize=3,
-                    label="CO2 ppm"
-                )
-
-# ====================================================
-# 1000 PPM THRESHOLD REFERENCE LINE
-# ====================================================
-#
-# A dashed red horizontal line at 1000 ppm marks the
-# standard indoor air quality "ventilate now" level.
-# Drawn across the full visible x range so it does
-# not affect axis auto-scaling.
-#
-# ====================================================
-
-                ax.axhline(
-                    y=CO2_MODERATE,
-                    color="#ff4444",
-                    linewidth=1.2,
-                    linestyle="--",
-                    label=f"{CO2_MODERATE} ppm threshold"
-                )
-
-# ====================================================
-# MIN / MAX ANNOTATION FOR VISIBLE WINDOW
-# ====================================================
-#
-# Annotates the minimum and maximum CO2 values within
-# the current graph window so engineering limits are
-# immediately readable without inspecting the CSV.
-#
-# ====================================================
-
-                if df["co2"].notna().any():
-                    co2_min = df["co2"].min()
-                    co2_max = df["co2"].max()
-                    ts_min  = df.loc[df["co2"].idxmin(), "timestamp"]
-                    ts_max  = df.loc[df["co2"].idxmax(), "timestamp"]
-
-                    ax.annotate(
-                        f"MIN {int(co2_min)} ppm",
-                        xy=(ts_min, co2_min),
-                        xytext=(10, 12),
-                        textcoords="offset points",
-                        color="#00ff99",
-                        fontsize=10,
-                        fontweight="bold",
-                        arrowprops=dict(
-                            arrowstyle="->",
-                            color="#00ff99",
-                            lw=1.2
-                        )
-                    )
-
-                    ax.annotate(
-                        f"MAX {int(co2_max)} ppm",
-                        xy=(ts_max, co2_max),
-                        xytext=(10, -18),
-                        textcoords="offset points",
-                        color="#ff6666",
-                        fontsize=10,
-                        fontweight="bold",
-                        arrowprops=dict(
-                            arrowstyle="->",
-                            color="#ff6666",
-                            lw=1.2
-                        )
-                    )
-
-                # Each journal event has a stable ID. A planned restart and
-                # its later confirmation update one event, not two lines.
-                journal_markers = restart_store.visible(cutoff, datetime.now()) if restart_store else []
-                restart_markers = combine_markers(journal_markers, infer_recorded_boots(df))
-                plot_restart_markers(ax, restart_markers)
-                restart_hover_id = None
-                restart_hover = ax.annotate('', xy=(0, 0), xytext=(12, 12),
-                    textcoords='offset points', color='#f1f5f9', fontsize=9,
-                    bbox=dict(boxstyle='round,pad=0.4', fc='#202c3e', ec='#94a3b8'),
-                    arrowprops=dict(arrowstyle='->', color='#94a3b8'), zorder=10)
-                restart_hover.set_visible(False)
-
-                ax.legend(
-                    facecolor="#0f1623",
-                    edgecolor="#1a2332",
-                    labelcolor="#94a3b8"
-                )
-
-                ax.set_title(f"CO2 History ({hours}h)", fontsize=15, fontweight="bold")
-                ax.set_ylabel("ppm", fontsize=12, fontweight="bold")
-                ax.set_xlabel("Time", fontsize=12, fontweight="bold")
-                ax.tick_params(axis="both", labelsize=10)
-                ax.grid(True, color="#1a2332", linestyle="--", linewidth=0.6)
-
-# ====================================================
-# FORCE EXACTLY 6 EVENLY-SPACED TIME TICKS ON X AXIS
-# ====================================================
-#
-# AutoDateLocator treats minticks as a hint and can
-# still produce fewer ticks for short time ranges.
-# Instead, manually compute 6 evenly-spaced positions
-# from the actual plotted x-axis limits — this is
-# guaranteed regardless of session length or history
-# window selected.
-#
-# ====================================================
-
-                x_min, x_max = ax.get_xlim()
-                tick_positions = np.linspace(x_min, x_max, 6)
-                ax.set_xticks(tick_positions)
-
-# ====================================================
-# SMART RANGE-AWARE TICK LABEL FORMATTER
-# ====================================================
-#
-# Chooses label format based on the visible time span:
-#
-#   same day          ->  HH:MM
-#   multi-day,        ->  dd HH:MM
-#     same month
-#   multi-month       ->  dd/mm HH:MM
-#
-# This avoids the "2026" year-only labels produced
-# when AutoDateFormatter loses locator scale context.
-#
-# ====================================================
-
-                t_start = mdates.num2date(x_min)
-                t_end   = mdates.num2date(x_max)
-
-                if t_start.date() == t_end.date():
-                    fmt = "%H:%M"
-                elif t_start.month == t_end.month:
-                    fmt = "%d %H:%M"
-                else:
-                    fmt = "%d/%m %H:%M"
-
-                ax.xaxis.set_major_formatter(
-                    mticker.FuncFormatter(
-                        lambda x, _: mdates.num2date(x).strftime(fmt)
-                    )
-                )
-
-                figure.autofmt_xdate(rotation=30)
-
-                canvas.draw()
-
-                log_txt(f"Graph updated for {hours}h range")
-
-        except Exception as e:
-            log_txt(f"GRAPH ERROR: {e}")
+        redraw_history_graph()
 
     except Exception as e:
         log_txt(f"MAIN LOOP ERROR: {e}")
@@ -3055,7 +3122,7 @@ def _process_result(result):
 # ============================================================
 
 log_txt("================================================")
-log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.13")
+log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.16")
 log_txt("================================================")
 
 log_txt(f"BLYNK TLS SERVER: {BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}")
@@ -3092,8 +3159,10 @@ abc_refresh_counter = ABC_REFRESH_EVERY
 # START BACKGROUND FETCH LOOP + QUEUE POLLER
 # ============================================================
 
+history_var.trace_add("write", on_history_range_changed)
 app.after(100, _poll_queue)
 app.after(0,   _trigger_fetch)
+app.after(250, request_server_history)
 threading.Thread(target=_health_worker, daemon=True).start()
 
 # ============================================================
