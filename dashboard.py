@@ -1,5 +1,5 @@
 # Blynk CO2 Dashboard for Windows PC
-# v2.16 — Zoom the graph with the mouse wheel.
+# v2.17 — Explain live sensor-health diagnostics on hover.
 # v2.8 — Reset CO2 sensor + WiFi RSSI signal strength display in bottom bar (V14) + 
 #        add few more variables into secret.h + Fix to ABC button
 
@@ -162,6 +162,7 @@ import matplotlib.ticker as mticker
 import numpy as np
 from server_history import (fetch_history_pin, fetch_server_history, merge_history, plot_history, HistoryRefresh)
 from sensor_status import co2_unavailable
+from health_tooltip import HealthTooltip
 from tls_config import parse_tls_config, safe_redirect
 from restart_events import (RestartStore, parse_journal, event_description, event_explanation, previous_observation,
                             WatchdogTraceStore, parse_watchdog_trace, WATCHDOG_STAGES,
@@ -2055,6 +2056,7 @@ label_msg = ctk.CTkLabel(
     text_color="#64748b"
 )
 label_msg.pack(pady=(4, 6))
+health_tooltip = HealthTooltip(label_msg)
 
 # ============================================================
 # GRAPH
@@ -3072,6 +3074,7 @@ def _process_result(result):
 
         if msg is not None:
             label_msg.configure(text=msg)
+            health_tooltip.update(msg)
 
         # ====================================================
         # SAVE CSV LOG
@@ -3122,7 +3125,7 @@ def _process_result(result):
 # ============================================================
 
 log_txt("================================================")
-log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.16")
+log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.17")
 log_txt("================================================")
 
 log_txt(f"BLYNK TLS SERVER: {BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}")
