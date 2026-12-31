@@ -51,12 +51,27 @@ class DashboardGraphIntegrationTest(unittest.TestCase):
   label=Label();env={'current_df':frame,'pd':pd,'mdates':mdates,'label_click_info':label,
                      'co2_color':lambda value:'white','log_txt':lambda value:None}
   exec(compile(ast.Module(body=[node],type_ignores=[]),'dashboard.py','exec'),env)
-  env.update({'graph_zoom':None,'ax':object()})
+  env.update({'graph_zoom':None,'ax':object(),'middle_clicks':[]})
   env['on_graph_click'](SimpleNamespace(xdata=mdates.date2num(when),inaxes=env['ax'],dblclick=False,button=1))
   self.assertIn('CO2 server saved',label.text)
   self.assertIn('minute average',label.text)
   self.assertIn('Temperature/humidity unavailable',label.text)
 
+ def test_triple_middle_click_refreshes_without_resetting_zoom(self):
+  source=(Path(__file__).resolve().parents[1]/'dashboard.py').read_text(encoding='utf-8')
+  node=next(x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef) and x.name=='on_graph_click')
+  ax=object(); calls=[]; clock=SimpleNamespace(monotonic=lambda:10.0)
+  env={'ax':ax,'graph_zoom':('x','y'),'current_df':None,'middle_clicks':[],'time':clock,
+       'request_server_history':lambda:calls.append('refresh'),'redraw_history_graph':lambda:calls.append('redraw')}
+  exec(compile(ast.Module(body=[node],type_ignores=[]),'dashboard.py','exec'),env)
+  def click(button=2,dblclick=False,where=ax,x=10,y=10):
+   env['on_graph_click'](SimpleNamespace(button=button,dblclick=dblclick,inaxes=where,x=x,y=y,xdata=None))
+  click();click(dblclick=True);self.assertEqual(calls,[])
+  click();self.assertEqual(calls,['refresh']);self.assertEqual(env['graph_zoom'],('x','y'))
+  click();click();clock.monotonic=lambda:12.0;click();self.assertEqual(calls,['refresh'])
+  click(x=100);click();self.assertEqual(calls,['refresh'])
+  click(button=1,dblclick=True);self.assertEqual(calls,['refresh','redraw']);self.assertIsNone(env['graph_zoom'])
+  click(where=None);self.assertEqual(env['middle_clicks'],[])
  def test_mouse_wheel_zoom_and_live_redraw_state(self):
   source=(Path(__file__).resolve().parents[1]/'dashboard.py').read_text(encoding='utf-8')
   node=next(x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef) and x.name=='on_graph_scroll')

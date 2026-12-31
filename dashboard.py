@@ -1,5 +1,5 @@
 # Blynk CO2 Dashboard for Windows PC
-# v2.17 — Explain live sensor-health diagnostics on hover.
+# v2.18 — Refresh server history with a triple middle-click.
 # v2.8 — Reset CO2 sensor + WiFi RSSI signal strength display in bottom bar (V14) + 
 #        add few more variables into secret.h + Fix to ABC button
 
@@ -2110,7 +2110,7 @@ canvas.get_tk_widget().pack(fill="both", expand=True, padx=16, pady=(4, 4))
 
 label_click_info = ctk.CTkLabel(
     app,
-    text="Click a point for details | Mouse wheel: zoom | Double-click: reset zoom",
+    text="Click: details | Wheel: zoom | Double left-click: reset | Triple middle-click: refresh history",
     font=("Segoe UI", 13),
     text_color="#475569"
 )
@@ -2487,6 +2487,9 @@ def _apply_connection_status(status):
 #
 # ============================================================
 
+middle_clicks = []
+
+
 def on_graph_click(event):
     """
     Handle mouse click on the graph canvas.
@@ -2495,7 +2498,21 @@ def on_graph_click(event):
 
     global current_df, graph_zoom
 
-    if event.inaxes == ax and event.dblclick:
+    if event.button == 2:
+        if event.inaxes != ax or event.x is None or event.y is None:
+            middle_clicks.clear()
+            return
+        now = time.monotonic()
+        if middle_clicks and (now - middle_clicks[0][0] > 1.2 or
+                (event.x - middle_clicks[0][1]) ** 2 + (event.y - middle_clicks[0][2]) ** 2 > 144):
+            middle_clicks.clear()
+        middle_clicks.append((now, event.x, event.y))
+        if len(middle_clicks) == 3:
+            middle_clicks.clear()
+            request_server_history()
+        return
+    middle_clicks.clear()
+    if event.button == 1 and event.inaxes == ax and event.dblclick:
         graph_zoom = None
         redraw_history_graph()
         return
@@ -2623,7 +2640,7 @@ canvas.mpl_connect("motion_notify_event", on_restart_hover)
 # ============================================================
 
 def request_server_history(*_):
-    """Fetch only on startup and range changes, without blocking live polls."""
+    """Fetch on startup, range changes or explicit refresh, without blocking live polls."""
     if not server_history_refresh.request():
         return
     label_history_sync.configure(text="Server history: loading…", text_color="#94a3b8")
@@ -3125,7 +3142,7 @@ def _process_result(result):
 # ============================================================
 
 log_txt("================================================")
-log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.17")
+log_txt("MH-Z19 ENGINEERING DASHBOARD STARTING — version 2.18")
 log_txt("================================================")
 
 log_txt(f"BLYNK TLS SERVER: {BLYNK_TLS_HOST}:{BLYNK_TLS_PORT}")
